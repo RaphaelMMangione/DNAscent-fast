@@ -1,0 +1,51 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg width="700" height="300" viewBox="0 0 700 300" xmlns="http://www.w3.org/2000/svg" font-family="DejaVu Sans, Arial" font-size="10"><rect width="100%" height="100%" fill="#ffffff"/>
+  <defs><marker id="am" markerWidth="7" markerHeight="7" refX="5" refY="3.5" orient="auto"><path d="M0,0 L7,3.5 L0,7 z" fill="#222"/></marker></defs>
+  <!-- grid: 14 columns (bases) x 11 rows (events), cell 22px, origin (100,50) -->
+  <text x="254" y="14" text-anchor="middle" font-weight="bold">bases of the read →</text>
+  <g font-size="10" text-anchor="middle" fill="#333">
+    <text x="111" y="42">A</text><text x="133" y="42">C</text><text x="155" y="42">G</text><text x="177" y="42">T</text><text x="199" y="42">T</text><text x="221" y="42">A</text><text x="243" y="42">C</text>
+    <text x="265" y="42">T</text><text x="287" y="42">G</text><text x="309" y="42">A</text><text x="331" y="42">T</text><text x="353" y="42">C</text><text x="375" y="42">A</text><text x="397" y="42">G</text>
+  </g>
+  <text x="40" y="170" text-anchor="middle" transform="rotate(-90 40 170)" font-weight="bold">events of the current →</text>
+  <!-- small signal levels as row labels -->
+  <g stroke="#4a90d9" stroke-width="2">
+    <line x1="68" y1="58" x2="90" y2="58"/><line x1="68" y1="84" x2="90" y2="84"/><line x1="68" y1="100" x2="90" y2="100"/><line x1="68" y1="129" x2="90" y2="129"/>
+    <line x1="68" y1="146" x2="90" y2="146"/><line x1="68" y1="170" x2="90" y2="170"/><line x1="68" y1="190" x2="90" y2="190"/><line x1="68" y1="216" x2="90" y2="216"/>
+    <line x1="68" y1="232" x2="90" y2="232"/><line x1="68" y1="258" x2="90" y2="258"/><line x1="68" y1="275" x2="90" y2="275"/>
+  </g>
+  <g id="grid" stroke="#ddd" fill="#fafafa">
+    <!-- full grid background -->
+    <rect x="100" y="50" width="308" height="242"/>
+  </g>
+  <!-- band cells (computed): for row r (0..10), columns from max(0, round(r*1.3)-2) to min(13, round(r*1.3)+2) -->
+  <g fill="#cfe2f3" stroke="#fff">
+    <rect x="100" y="50" width="22" height="22"/><rect x="122" y="50" width="22" height="22"/><rect x="144" y="50" width="22" height="22"/>
+    <rect x="100" y="72" width="22" height="22"/><rect x="122" y="72" width="22" height="22"/><rect x="144" y="72" width="22" height="22"/><rect x="166" y="72" width="22" height="22"/>
+    <rect x="122" y="94" width="22" height="22"/><rect x="144" y="94" width="22" height="22"/><rect x="166" y="94" width="22" height="22"/><rect x="188" y="94" width="22" height="22"/><rect x="210" y="94" width="22" height="22"/>
+    <rect x="144" y="116" width="22" height="22"/><rect x="166" y="116" width="22" height="22"/><rect x="188" y="116" width="22" height="22"/><rect x="210" y="116" width="22" height="22"/><rect x="232" y="116" width="22" height="22"/>
+    <rect x="166" y="138" width="22" height="22"/><rect x="188" y="138" width="22" height="22"/><rect x="210" y="138" width="22" height="22"/><rect x="232" y="138" width="22" height="22"/><rect x="254" y="138" width="22" height="22"/>
+    <rect x="210" y="160" width="22" height="22"/><rect x="232" y="160" width="22" height="22"/><rect x="254" y="160" width="22" height="22"/><rect x="276" y="160" width="22" height="22"/><rect x="298" y="160" width="22" height="22"/>
+    <rect x="232" y="182" width="22" height="22"/><rect x="254" y="182" width="22" height="22"/><rect x="276" y="182" width="22" height="22"/><rect x="298" y="182" width="22" height="22"/><rect x="320" y="182" width="22" height="22"/>
+    <rect x="254" y="204" width="22" height="22"/><rect x="276" y="204" width="22" height="22"/><rect x="298" y="204" width="22" height="22"/><rect x="320" y="204" width="22" height="22"/><rect x="342" y="204" width="22" height="22"/>
+    <rect x="298" y="226" width="22" height="22"/><rect x="320" y="226" width="22" height="22"/><rect x="342" y="226" width="22" height="22"/><rect x="364" y="226" width="22" height="22"/><rect x="386" y="226" width="22" height="22"/>
+    <rect x="320" y="248" width="22" height="22"/><rect x="342" y="248" width="22" height="22"/><rect x="364" y="248" width="22" height="22"/><rect x="386" y="248" width="22" height="22"/>
+    <rect x="342" y="270" width="22" height="22"/><rect x="364" y="270" width="22" height="22"/><rect x="386" y="270" width="22" height="22"/>
+  </g>
+  <!-- best path -->
+  <polyline points="111,61 133,83 155,105 177,127 199,127 221,149 243,171 265,193 287,193 309,215 331,237 353,259 375,259 397,281" fill="none" stroke="#e76f51" stroke-width="3" stroke-linejoin="round"/>
+  <!-- one cell and its 3 neighbours -->
+  <rect x="254" y="182" width="22" height="22" fill="#b23a48"/>
+  <!-- legend -->
+  <g transform="translate(430,60)" font-size="10">
+    <rect x="0" y="0" width="16" height="12" fill="#fafafa" stroke="#ccc"/><text x="24" y="10">cell not computed (far from the path)</text>
+    <rect x="0" y="22" width="16" height="12" fill="#cfe2f3"/><text x="24" y="32">cell of the band: computed</text>
+    <line x1="0" y1="52" x2="16" y2="52" stroke="#e76f51" stroke-width="3"/><text x="24" y="56">best path = the alignment</text>
+    <rect x="0" y="68" width="16" height="12" fill="#b23a48"/><text x="24" y="78">one cell: "does this event come</text>
+    <text x="24" y="91">from this base?" — its score needs</text>
+    <text x="24" y="104">the cells above, left and up-left</text>
+    <text x="0" y="132" font-size="9.5" fill="#555">Reading the path: going right = moving</text>
+    <text x="0" y="145" font-size="9.5" fill="#555">to the next base; going down = the next</text>
+    <text x="0" y="158" font-size="9.5" fill="#555">event; diagonal = next event AND next base.</text>
+  </g>
+</svg>

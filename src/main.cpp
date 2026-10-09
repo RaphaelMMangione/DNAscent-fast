@@ -1,0 +1,395 @@
+//----------------------------------------------------------
+// DNAscent_fast: streaming `detect`.
+//
+//   reader (BAM) -> work queue -> T preprocessing workers --+--> CPU CNN (TensorFlow, inline) --+--> writer
+//                                                           +--> GPU queue -> GPU passes -------+
+//
+// With --GPU, every read's CNN runs on the GPU(s) with the CUDA network (gpunet.cu): one
+// pass takes many reads concatenated, so short and long reads cost the same per position.
+// The GPU queue is bounded in positions, which paces preprocessing to the GPU. Without
+// --GPU, each worker runs the TensorFlow model of the read it has just preprocessed.
+//----------------------------------------------------------
+
+#include "core.h"
+#include "cnn.h"
+#include "gpunet.h"
+#include <thread>
+#include <mutex>
+#include <condition_variable>
+#include <deque>
+#include <atomic>
+#include <fstream>
+#include <iostream>
+#include <iomanip>
+#include <sstream>
+#include <chrono>
+#include <ctime>
+#include <cstring>
+#include <algorithm>
+#include <memory>
+#include <unistd.h>
+#include <limits.h>
+#include <sys/resource.h>
+#include <sys/syscall.h>
+
+using namespace df;
+
+static const char *help =
+"DNAscent_fast detect: streaming rewrite of DNAscent detect (same models, same calls).\n"
+"  -b,--bam         alignment BAM\n"
+"  -r,--reference   reference fasta\n"
+"  -i,--index       DNAscent index\n"
+"  -o,--output      output file (.detect)\n"
+"  -t,--threads     preprocessing threads (default 1)\n"
+"  --GPU            GPU device(s), e.g. 0 or 0,1 (default: CPU only)\n"
+"  --batch          ignored (accepted for command-line compatibility)\n"
+"  -q,--quality     minimum mapping quality (default 20)\n"
+"  -l,--length      minimum reference span in bp (default 1000)\n";
+
+struct Args {
+	std::string bam, ref, index, out;
+	unsigned threads = 1;
+	std::vector<int> gpus;
+	int batch = 16;
+	int minQ = 20, minL = 1000;
+};
+
+static Args parseArgs(int argc, char **argv){
+	Args a;
+	for (int i = 2; i < argc; i++){
+		std::string f = argv[i];
+		auto val = [&]() -> std::string { if (i + 1 >= argc){ std::cerr << "missing value for " << f << std::endl; exit(1); } return argv[++i]; };
+		if (f == "-b" or f == "--bam") a.bam = val();
+		else if (f == "-r" or f == "--reference") a.ref = val();
+		else if (f == "-i" or f == "--index") a.index = val();
+		else if (f == "-o" or f == "--output") a.out = val();
+		else if (f == "-t" or f == "--threads") a.threads = std::stoi(val());
+		else if (f == "-q" or f == "--quality") a.minQ = std::stoi(val());
+		else if (f == "-l" or f == "--length") a.minL = std::stoi(val());
+		else if (f == "--batch") a.batch = std::stoi(val());
+		else if (f == "--GPU"){
+			std::stringstream ss(val());
+			std::string g;
+			while (std::getline(ss, g, ',')) a.gpus.push_back(std::stoi(g));
+		}
+		else if (f == "-h" or f == "--help"){ std::cout << help; exit(0); }
+		else { std::cerr << "unknown option " << f << std::endl << help; exit(1); }
+	}
+	if (a.bam.empty() or a.ref.empty() or a.index.empty() or a.out.empty()){ std::cerr << help; exit(1); }
+	if (a.out.size() < 7 or a.out.substr(a.out.size() - 7) != ".detect"){
+		std::cerr << "only .detect output is supported" << std::endl;
+		exit(1);
+	}
+	a.batch = std::max(1, a.batch);
+	return a;
+}
+
+static std::string exeDir(){
+	char buf[PATH_MAX];
+	ssize_t n = readlink("/proc/self/exe", buf, sizeof(buf) - 1);
+	if (n <= 0) return ".";
+	buf[n] = 0;
+	std::string p(buf);
+	p = p.substr(0, p.rfind('/'));          //bin
+	return p.substr(0, p.rfind('/'));       //project root
+}
+
+static int envInt(const char *name, int dflt){ const char *v = getenv(name); return v ? atoi(v) : dflt; }
+
+//the original's read filter (htsInterface.cpp countRecords/getRefEnd)
+static bool passesFilter(bam1_t *r, int minQ, int minL){
+	int span = 0;
+	const uint32_t *cig = bam_get_cigar(r);
+	for (unsigned i = 0; i < r->core.n_cigar; i++){
+		int op = bam_cigar_op(cig[i]);
+		if (op == BAM_CMATCH or op == BAM_CEQUAL or op == BAM_CDIFF or op == BAM_CDEL or op == BAM_CREF_SKIP) span += bam_cigar_oplen(cig[i]);
+	}
+	return r->core.qual >= minQ and span >= minL and r->core.l_qseq != 0;
+}
+
+//simple bounded/unbounded blocking queue
+template<class T> class Queue {
+	std::mutex m;
+	std::condition_variable cvPop, cvPush;
+	std::deque<T> q;
+	size_t cap;
+	bool closed = false;
+public:
+	explicit Queue(size_t cap = SIZE_MAX) : cap(cap) {}
+	void push(T v){
+		std::unique_lock<std::mutex> l(m);
+		cvPush.wait(l, [&]{ return q.size() < cap; });
+		q.push_back(std::move(v));
+		cvPop.notify_one();
+	}
+	bool pop(T &v){
+		std::unique_lock<std::mutex> l(m);
+		cvPop.wait(l, [&]{ return not q.empty() or closed; });
+		if (q.empty()) return false;
+		v = std::move(q.front()); q.pop_front();
+		cvPush.notify_one();
+		return true;
+	}
+	void close(){ std::lock_guard<std::mutex> l(m); closed = true; cvPop.notify_all(); }
+};
+
+//GPU work queue, bounded in positions so preprocessing never runs far ahead of the GPU
+class GpuQueue {
+	std::mutex m;
+	std::condition_variable cvPop, cvPush;
+	std::deque<Job *> q;
+	size_t queued = 0;  //positions
+	const size_t capacity;
+	bool closed = false;
+public:
+	explicit GpuQueue(size_t capacity) : capacity(capacity) {}
+	void push(Job *j){
+		std::unique_lock<std::mutex> l(m);
+		//a read longer than the whole capacity still goes in once the queue is empty
+		cvPush.wait(l, [&]{ return queued == 0 or queued + j->N <= capacity; });
+		q.push_back(j); queued += j->N;
+		cvPop.notify_one();
+	}
+	//waits for a job, then for up to `linger` until `positions` are queued; takes jobs up to
+	//`positions` (at least one). Returns false only once the queue is closed and empty.
+	bool popBatch(std::vector<Job *> &out, size_t positions, std::chrono::microseconds linger){
+		std::unique_lock<std::mutex> l(m);
+		while (true){
+			cvPop.wait(l, [&]{ return not q.empty() or closed; });
+			if (q.empty()) return false;
+			if (queued < positions and not closed) cvPop.wait_for(l, linger, [&]{ return queued >= positions or closed; });
+			//another dispatcher may have emptied the queue while this one lingered
+			if (not q.empty()) break;
+		}
+		size_t taken = 0;
+		while (not q.empty() and (out.empty() or taken + q.front()->N <= positions)){
+			taken += q.front()->N; queued -= q.front()->N;
+			out.push_back(q.front()); q.pop_front();
+		}
+		cvPush.notify_all();
+		return true;
+	}
+	void close(){ std::lock_guard<std::mutex> l(m); closed = true; cvPop.notify_all(); }
+};
+
+int main(int argc, char **argv){
+
+	//full-precision math as in DNAscent's main(): TF32 (GPU) and oneDNN (CPU) kernels change the CNN
+	//outputs by up to ~0.03. Both are read before main() runs, so re-exec with them set.
+	const char *onednn = getenv("TF_ENABLE_ONEDNN_OPTS"), *tf32 = getenv("NVIDIA_TF32_OVERRIDE");
+	if (not onednn or std::string(onednn) != "0" or not tf32 or std::string(tf32) != "0"){
+		setenv("TF_ENABLE_ONEDNN_OPTS", "0", 1);
+		setenv("NVIDIA_TF32_OVERRIDE", "0", 1);
+		char self[PATH_MAX];
+		ssize_t len = readlink("/proc/self/exe", self, sizeof(self) - 1);
+		if (len != -1){ self[len] = 0; execv(self, argv); }
+	}
+
+	if (argc < 2 or std::string(argv[1]) != "detect"){ std::cerr << "usage: DNAscent detect [options]\n" << help; return 1; }
+	Args args = parseArgs(argc, argv);
+	const std::string root = exeDir();
+	const bool useGPU = not args.gpus.empty();
+
+	//without --GPU, TensorFlow runs the CNN and must not touch the GPUs; with --GPU it is not used
+	if (not useGPU) setenv("CUDA_VISIBLE_DEVICES", "", 1);
+	setenv("TF_CPP_MIN_LOG_LEVEL", envInt("DF_TF_LOG", 0) ? "0" : "2", 0);
+
+	auto tStart = std::chrono::steady_clock::now();
+	//phase timestamps for DF_STATS
+	const bool stats = envInt("DF_STATS", 0);
+	auto mark = [&](const char *what){
+		if (stats) fprintf(stderr, "TIME %6.2f s  %s\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - tStart).count(), what);
+	};
+	g_pore.load(root + "/pore_models/r10.4.1_400bps.nucleotide.9mer.model");
+	Index index;
+	std::cout << "Loading DNAscent index... " << std::flush;
+	index.load(args.index);
+	std::cout << "ok." << std::endl;
+	mark("index loaded");
+	Reference reference;
+	std::cout << "Importing reference... " << std::flush;
+	reference.load(args.ref);
+	std::cout << "ok." << std::endl;
+
+	//CNN: CUDA network on each GPU (several streams per GPU), or the TensorFlow model on the CPU
+	std::vector<std::unique_ptr<GpuNet>> gpuNets;
+	const int streamsPerGpu = std::max(1, envInt("DF_GPU_STREAMS", 2));
+	for (int g : args.gpus)
+		for (int s = 0; s < streamsPerGpu; s++) gpuNets.emplace_back(new GpuNet(root + "/models/detect_BrdUEdU_r10_4_1.dfw", g));
+	mark("reference loaded");
+	Model cpuModel;
+	if (not useGPU)
+		cpuModel = loadModel(root + "/dnn_models/detect_model_BrdUEdU_DNAr10_4_1/", "serving_default_input_1", "serving_default_input_2", "serving_default_input_3", Device::CPU, 0, args.threads);
+
+	mark("CNN ready");
+	//output + log
+	std::ofstream out(args.out);
+	if (not out.is_open()){ std::cerr << "cannot open " << args.out << std::endl; return 1; }
+	{
+		auto t = std::time(nullptr);
+		auto tm = *std::localtime(&t);
+		std::ostringstream oss;
+		oss << std::put_time(&tm, "%d/%m/%Y %H:%M:%S");
+		out << "#Alignment " << args.bam << "\n#Genome " << args.ref << "\n#Index " << args.index << "\n#Threads " << args.threads
+		    << "\n#Compute " << (useGPU ? "GPU" : "CPU") << "\n#Mode CNN\n#MappingQuality " << args.minQ << "\n#MappingLength " << args.minL
+		    << "\n#SystemStartTime " << oss.str() << "\n#Software " << root << "\n#Version 4.2.1-fast\n#Commit DNAscent_fast\n";
+	}
+	std::string logName = args.out.substr(0, args.out.size() - 7) + ".detect.log";
+	std::ofstream logfile(logName);
+	std::mutex logMtx;
+
+	htsFile *bam = sam_open(args.bam.c_str(), "r");
+	if (not bam){ std::cerr << "cannot open " << args.bam << std::endl; return 1; }
+	bam_hdr_t *hdr = sam_hdr_read(bam);
+
+	//progress: total counted in the background (the original pre-scans the whole BAM first)
+	std::atomic<long> total(-1), done(0), failed(0);
+	std::thread counter([&](){
+		htsFile *f = sam_open(args.bam.c_str(), "r");
+		bam_hdr_t *h = sam_hdr_read(f);
+		bam1_t *r = bam_init1();
+		long n = 0;
+		while (sam_read1(f, h, r) >= 0) if (passesFilter(r, args.minQ, args.minL)) n++;
+		bam_destroy1(r); bam_hdr_destroy(h); hts_close(f);
+		total = n;
+	});
+
+	pod5Init();
+
+	//GPU pass size and queue bound, in positions (a pass needs ~5 kB of GPU memory per position)
+	const size_t gpuBatch = std::max(1, envInt("DF_GPU_BATCH", 262144));
+	Queue<bam1_t *> work(std::max(64u, 8 * args.threads));
+	Queue<Job *> written;
+	GpuQueue gpuQueue(4 * gpuBatch * std::max<size_t>(1, gpuNets.size()));
+
+	std::atomic<long> nCpu(0), nGpu(0);
+	//time accounting (seconds summed over threads) and positions, for the end-of-run summary
+	std::atomic<double> tPrep(0), tCpuCnn(0), tGpuRun(0), tWaitWork(0), tWaitGpuQueue(0), tWaitPop(0), tPush(0);
+	std::atomic<long long> posCpu(0), posGpu(0);
+	auto addTime = [](std::atomic<double> &a, double v){ double o = a.load(); while (not a.compare_exchange_weak(o, o + v)); };
+	auto secsSince = [](std::chrono::steady_clock::time_point t0){ return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(); };
+
+	//writer
+	std::thread writer([&](){
+		Job *j;
+		auto last = std::chrono::steady_clock::now();
+		while (written.pop(j)){
+			out << j->output;
+			delete j;
+			done++;
+			auto now = std::chrono::steady_clock::now();
+			if (now - last > std::chrono::milliseconds(500)){
+				last = now;
+				long t = total;
+				double el = std::chrono::duration<double>(now - tStart).count();
+				std::cout << "\r" << done << "/" << (t < 0 ? std::string("?") : std::to_string(t)) << " reads  failed: " << failed
+				          << "  " << std::fixed << std::setprecision(0) << done / el << " reads/s   " << std::flush;
+			}
+		}
+	});
+
+	//GPU dispatchers: one per GpuNet (stream); while one pass runs on the GPU, the others gather
+	//their next batch or format their outputs
+	std::vector<std::thread> dispatchers;
+	const auto linger = std::chrono::microseconds(1000 * envInt("DF_GPU_LINGER_MS", 5));
+	std::atomic<long> gpuPasses(0);
+	for (auto &net : gpuNets){
+		dispatchers.emplace_back([&, n = net.get()](){
+			std::vector<Job *> batch;
+			auto td0 = std::chrono::steady_clock::now(); double myRun = 0; int myPasses = 0;
+			while (true){
+				batch.clear();
+				auto tp0 = std::chrono::steady_clock::now();
+				if (not gpuQueue.popBatch(batch, gpuBatch, linger)) break;
+				addTime(tWaitPop, secsSince(tp0));
+				auto tr0 = std::chrono::steady_clock::now();
+				n->runJobs(batch);
+				addTime(tGpuRun, secsSince(tr0)); myRun += secsSince(tr0); myPasses++;
+				auto tw0 = std::chrono::steady_clock::now();
+				for (Job *j : batch){ posGpu += j->N; written.push(j); }
+				addTime(tPush, secsSince(tw0));
+				nGpu += batch.size();
+				gpuPasses++;
+			}
+			if (stats) fprintf(stderr, "DISPATCHER started %.2f s, ran %.2f s in %d passes, ended %.2f s\n", std::chrono::duration<double>(td0 - tStart).count(), myRun, myPasses, secsSince(tStart));
+		});
+	}
+
+	//preprocessing workers
+	std::vector<std::thread> workers;
+	for (unsigned w = 0; w < args.threads; w++){
+		workers.emplace_back([&](){
+			//lower priority than the GPU dispatchers and TF's GPU threads, so a saturated CPU
+			//never delays feeding the GPU
+			setpriority(PRIO_PROCESS, (id_t) syscall(SYS_gettid), envInt("DF_WORKER_NICE", 5));
+			bam1_t *rec;
+			std::vector<Job *> one(1);
+			while (true){
+				auto tw0 = std::chrono::steady_clock::now();
+				if (not work.pop(rec)) break;
+				addTime(tWaitWork, secsSince(tw0));
+				Job *job = new Job;
+				auto tp0 = std::chrono::steady_clock::now();
+				PrepResult pr = preprocess(rec, hdr, index, reference, *job);
+				addTime(tPrep, secsSince(tp0));
+				bam_destroy1(rec);
+				if (pr.status != PrepStatus::OK){
+					if (not pr.message.empty()){ std::lock_guard<std::mutex> l(logMtx); logfile << pr.message << "\n"; }
+					if (pr.status == PrepStatus::FAILED) failed++;
+					job->output.clear();
+					written.push(job);  //counted as processed, writes nothing
+					continue;
+				}
+				if (useGPU){
+					auto tq0 = std::chrono::steady_clock::now();
+					gpuQueue.push(job);
+					addTime(tWaitGpuQueue, secsSince(tq0));
+				}
+				else{
+					one[0] = job;
+					auto tc0 = std::chrono::steady_clock::now();
+					runJobs(cpuModel, one);
+					addTime(tCpuCnn, secsSince(tc0));
+					posCpu += job->N;
+					nCpu++;
+					written.push(job);
+				}
+			}
+		});
+	}
+
+	//reader
+	bam1_t *rec = bam_init1();
+	while (sam_read1(bam, hdr, rec) >= 0){
+		if (passesFilter(rec, args.minQ, args.minL)){ work.push(rec); rec = bam_init1(); }
+	}
+	bam_destroy1(rec);
+	work.close();
+	mark("BAM read");
+	for (auto &t : workers) t.join();
+	mark("preprocessing done");
+	gpuQueue.close();
+	for (auto &t : dispatchers) t.join();
+	mark("GPU done");
+	written.close();
+	writer.join();
+	counter.join();
+	mark("output written");
+
+	double el = std::chrono::duration<double>(std::chrono::steady_clock::now() - tStart).count();
+	std::cout << "\r" << done << "/" << total << " reads  failed: " << failed << "  " << std::fixed << std::setprecision(1) << el << " s            " << std::endl;
+
+	if (envInt("DF_STATS", 0))
+		fprintf(stderr, "STATS workers waiting: for reads %.1f thread-s, on the full GPU queue %.1f thread-s | dispatchers: waiting for jobs %.2f s, pushing output %.2f s\n", tWaitWork.load(), tWaitGpuQueue.load(), tWaitPop.load(), tPush.load()),
+		fprintf(stderr, "STATS prep %.1f thread-s | cpu cnn %ld reads, %.1f thread-s, %lld pos (%.2f us/pos) | gpu %ld reads in %ld passes, %.1f s summed over streams, %lld pos (%.3f us/pos)\n",
+		        tPrep.load(), (long) nCpu, tCpuCnn.load(), (long long) posCpu, posCpu ? 1e6 * tCpuCnn.load() / posCpu : 0.0,
+		        (long) nGpu, (long) gpuPasses, tGpuRun.load(), (long long) posGpu, posGpu ? 1e6 * tGpuRun.load() / posGpu : 0.0);
+	printPrepProfile();
+	out.close();
+	logfile.close();
+	pod5Terminate();
+	bam_hdr_destroy(hdr);
+	hts_close(bam);
+	//TF sessions are left to process exit (closing them races TF's own teardown)
+	_exit(0);
+}

@@ -1,0 +1,49 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg width="700" height="330" viewBox="0 0 700 330" xmlns="http://www.w3.org/2000/svg" font-family="DejaVu Sans, Arial" font-size="10"><rect width="100%" height="100%" fill="#ffffff"/>
+  <defs>
+    <pattern id="hatch" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><line x1="0" y1="0" x2="0" y2="6" stroke="#e08a8a" stroke-width="2"/></pattern>
+    <marker id="ta" markerWidth="8" markerHeight="8" refX="6" refY="4" orient="auto"><path d="M0,0 L8,4 L0,8 z" fill="#555"/></marker>
+  </defs>
+  <!-- unit = 32 px, origin x = 70 -->
+  <text x="10" y="14" font-weight="bold" fill="#b23a48" font-size="11">Before — original DNAscent: batch by batch</text>
+  <g transform="translate(0,22)">
+    <text x="10" y="15" fill="#555">core 1</text><text x="10" y="39" fill="#555">core 2</text><text x="10" y="63" fill="#555">core 3</text><text x="10" y="87" fill="#555">core 4</text>
+    <!-- batch 1: reads 1-4 lengths 3,8,2,4 -->
+    <rect x="70" y="2" width="96" height="18" fill="#4a90d9"/><text x="118" y="15" text-anchor="middle" fill="#fff">read 1</text>
+    <rect x="166" y="2" width="160" height="18" fill="url(#hatch)"/>
+    <rect x="70" y="26" width="256" height="18" fill="#1d5fa0"/><text x="198" y="39" text-anchor="middle" fill="#fff">read 2 (long)</text>
+    <rect x="70" y="50" width="64" height="18" fill="#4a90d9"/><text x="102" y="63" text-anchor="middle" fill="#fff">read 3</text>
+    <rect x="134" y="50" width="192" height="18" fill="url(#hatch)"/>
+    <rect x="70" y="74" width="128" height="18" fill="#4a90d9"/><text x="134" y="87" text-anchor="middle" fill="#fff">read 4</text>
+    <rect x="198" y="74" width="128" height="18" fill="url(#hatch)"/>
+    <!-- reading pause 1.5 units -->
+    <rect x="326" y="0" width="48" height="94" fill="#e6e6e6"/>
+    <text x="350" y="108" text-anchor="middle" font-size="8.5" fill="#666">read next</text><text x="350" y="118" text-anchor="middle" font-size="8.5" fill="#666">batch</text>
+    <!-- batch 2: reads 5-8 lengths 5,2,7,3 -->
+    <rect x="374" y="2" width="160" height="18" fill="#4a90d9"/><text x="454" y="15" text-anchor="middle" fill="#fff">read 5</text>
+    <rect x="534" y="2" width="64" height="18" fill="url(#hatch)"/>
+    <rect x="374" y="26" width="64" height="18" fill="#4a90d9"/><text x="406" y="39" text-anchor="middle" fill="#fff">read 6</text>
+    <rect x="438" y="26" width="160" height="18" fill="url(#hatch)"/>
+    <rect x="374" y="50" width="224" height="18" fill="#1d5fa0"/><text x="486" y="63" text-anchor="middle" fill="#fff">read 7 (long)</text>
+    <rect x="374" y="74" width="96" height="18" fill="#4a90d9"/><text x="422" y="87" text-anchor="middle" fill="#fff">read 8</text>
+    <rect x="470" y="74" width="128" height="18" fill="url(#hatch)"/>
+    <line x1="598" y1="-4" x2="598" y2="98" stroke="#b23a48" stroke-width="2"/>
+    <text x="604" y="50" fill="#b23a48" font-weight="bold">all 8 reads</text><text x="604" y="62" fill="#b23a48" font-weight="bold">done</text>
+    <line x1="70" y1="128" x2="690" y2="128" stroke="#555" marker-end="url(#ta)"/><text x="682" y="142" text-anchor="end" fill="#555">time</text>
+  </g>
+  <text x="10" y="190" font-weight="bold" fill="#2a9d8f" font-size="11">Now — DNAscent_fast: each core takes the next read as soon as it is free</text>
+  <g transform="translate(0,198)">
+    <text x="10" y="15" fill="#555">core 1</text><text x="10" y="39" fill="#555">core 2</text><text x="10" y="63" fill="#555">core 3</text><text x="10" y="87" fill="#555">core 4</text>
+    <rect x="70" y="2" width="96" height="18" fill="#4a90d9"/><text x="118" y="15" text-anchor="middle" fill="#fff">read 1</text>
+    <rect x="166" y="2" width="64" height="18" fill="#4a90d9" opacity=".8"/><text x="198" y="15" text-anchor="middle" fill="#fff">read 6</text>
+    <rect x="230" y="2" width="96" height="18" fill="#4a90d9"/><text x="278" y="15" text-anchor="middle" fill="#fff">read 8</text>
+    <rect x="70" y="26" width="256" height="18" fill="#1d5fa0"/><text x="198" y="39" text-anchor="middle" fill="#fff">read 2 (long)</text>
+    <rect x="70" y="50" width="64" height="18" fill="#4a90d9"/><text x="102" y="63" text-anchor="middle" fill="#fff">read 3</text>
+    <rect x="134" y="50" width="160" height="18" fill="#4a90d9" opacity=".8"/><text x="214" y="63" text-anchor="middle" fill="#fff">read 5</text>
+    <rect x="70" y="74" width="128" height="18" fill="#4a90d9"/><text x="134" y="87" text-anchor="middle" fill="#fff">read 4</text>
+    <rect x="198" y="74" width="224" height="18" fill="#1d5fa0"/><text x="310" y="87" text-anchor="middle" fill="#fff">read 7 (long)</text>
+    <line x1="422" y1="-4" x2="422" y2="98" stroke="#2a9d8f" stroke-width="2"/>
+    <text x="428" y="50" fill="#2a9d8f" font-weight="bold">all 8 reads done,</text><text x="428" y="62" fill="#2a9d8f" font-weight="bold">much earlier</text>
+    <line x1="70" y1="106" x2="690" y2="106" stroke="#555" marker-end="url(#ta)"/><text x="682" y="120" text-anchor="end" fill="#555">time</text>
+  </g>
+</svg>

@@ -1,0 +1,23 @@
+# build outputs
+*.o
+bin/
+# local backups of earlier versions
+attic/
+# links to the libraries and models of an existing DNAscent build (see README)
+tensorflow
+dnn_models
+pore_models
+third_party/
+# python caches
+__pycache__/
+# macOS metadata written when the folder is opened over the network
+._*
+.DS_Store
+# internal documents (dataset names, local paths): kept on the server, not published
+NOTES.md
+docs/*.html
+docs/*.pdf
+docs/build_report.py
+docs/french/
+docs/internal/
+tools/reval.sh

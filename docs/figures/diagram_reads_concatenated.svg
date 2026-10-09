@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg width="700" height="120" viewBox="0 0 700 120" xmlns="http://www.w3.org/2000/svg" font-family="DejaVu Sans, Arial" font-size="10.5"><rect width="100%" height="100%" fill="#ffffff"/>
+  <g transform="translate(10,20)">
+    <rect x="0" y="0" width="18" height="34" fill="#ddd"/>
+    <rect x="18" y="0" width="150" height="34" fill="#4a90d9"/><text x="93" y="22" text-anchor="middle" fill="#fff">read A</text>
+    <rect x="168" y="0" width="18" height="34" fill="#ddd"/>
+    <rect x="186" y="0" width="70" height="34" fill="#2a9d8f"/><text x="221" y="22" text-anchor="middle" fill="#fff">read B</text>
+    <rect x="256" y="0" width="18" height="34" fill="#ddd"/>
+    <rect x="274" y="0" width="260" height="34" fill="#e76f51"/><text x="404" y="22" text-anchor="middle" fill="#fff">read C (long)</text>
+    <rect x="534" y="0" width="18" height="34" fill="#ddd"/>
+    <rect x="552" y="0" width="100" height="34" fill="#9b5de5"/><text x="602" y="22" text-anchor="middle" fill="#fff">read D</text>
+    <rect x="652" y="0" width="18" height="34" fill="#ddd"/>
+    <path d="M140 46 L140 54 L196 54 L196 46" fill="none" stroke="#222" stroke-width="1.5"/>
+    <text x="168" y="70" text-anchor="middle" font-size="9.5">network window</text>
+    <text x="168" y="82" text-anchor="middle" font-size="9.5">at the end of read A:</text>
+    <text x="168" y="94" text-anchor="middle" font-size="9.5">it only sees zeros</text>
+    <line x1="177" y1="-4" x2="177" y2="40" stroke="#555" stroke-dasharray="2,2"/>
+    <text x="300" y="70" font-size="9.5" fill="#555">grey: 8 separator positions, reset to zero at every stage of the network</text>
+  </g>
+</svg>

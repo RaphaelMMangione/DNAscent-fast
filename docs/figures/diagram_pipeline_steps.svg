@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg width="700" height="215" viewBox="0 0 700 215" xmlns="http://www.w3.org/2000/svg" font-family="DejaVu Sans, Arial" font-size="11"><rect width="100%" height="100%" fill="#ffffff"/>
+  <defs><marker id="ar" markerWidth="9" markerHeight="9" refX="7" refY="4.5" orient="auto"><path d="M0,0 L9,4.5 L0,9 z" fill="#555"/></marker></defs>
+  <rect x="5" y="20" width="95" height="44" rx="6" fill="#fff" stroke="#888"/>
+  <text x="52" y="38" text-anchor="middle" font-weight="bold">pod5</text><text x="52" y="54" text-anchor="middle" font-size="9.5">raw current</text>
+  <rect x="5" y="140" width="95" height="44" rx="6" fill="#fff" stroke="#888"/>
+  <text x="52" y="158" text-anchor="middle" font-weight="bold">BAM</text><text x="52" y="174" text-anchor="middle" font-size="9.5">alignment</text>
+  <polyline points="12,75 20,70 26,82 34,72 40,79 48,68 55,84 62,74 70,77 78,69 86,80 94,73" fill="none" stroke="#4a90d9" stroke-width="1.5"/>
+  <rect x="118" y="8" width="430" height="196" rx="10" fill="#eaf2fb" stroke="#4a90d9" stroke-dasharray="5,3"/>
+  <text x="333" y="25" text-anchor="middle" fill="#2c5d8f" font-weight="bold">Preprocessing — processor (CPU)</text>
+  <g>
+    <rect x="130" y="40" width="125" height="50" rx="7" fill="#4a90d9"/>
+    <text x="192" y="60" text-anchor="middle" fill="#fff" font-weight="bold">1. Read current</text>
+    <text x="192" y="76" text-anchor="middle" fill="#fff" font-size="9.5">convert to pA</text>
+    <rect x="273" y="40" width="125" height="50" rx="7" fill="#4a90d9"/>
+    <text x="335" y="60" text-anchor="middle" fill="#fff" font-weight="bold">2. Events</text>
+    <text x="335" y="76" text-anchor="middle" fill="#fff" font-size="9.5">cut into steps</text>
+    <rect x="416" y="40" width="125" height="50" rx="7" fill="#4a90d9"/>
+    <text x="478" y="60" text-anchor="middle" fill="#fff" font-weight="bold">3. Align</text>
+    <text x="478" y="76" text-anchor="middle" fill="#fff" font-size="9.5">steps ↔ bases</text>
+    <rect x="273" y="132" width="268" height="50" rx="7" fill="#4a90d9"/>
+    <text x="407" y="152" text-anchor="middle" fill="#fff" font-weight="bold">4. Prepare the network inputs</text>
+    <text x="407" y="168" text-anchor="middle" fill="#fff" font-size="9.5">for each base: its 9-mer + its current measurements</text>
+    <line x1="255" y1="65" x2="271" y2="65" stroke="#555" stroke-width="1.6" marker-end="url(#ar)"/>
+    <line x1="398" y1="65" x2="414" y2="65" stroke="#555" stroke-width="1.6" marker-end="url(#ar)"/>
+    <line x1="478" y1="90" x2="478" y2="130" stroke="#555" stroke-width="1.6" marker-end="url(#ar)"/>
+  </g>
+  <line x1="100" y1="42" x2="128" y2="58" stroke="#555" stroke-width="1.6" marker-end="url(#ar)"/>
+  <line x1="100" y1="160" x2="128" y2="80" stroke="#555" stroke-width="1.6" marker-end="url(#ar)"/>
+  <rect x="566" y="22" width="128" height="76" rx="10" fill="#f4a261"/>
+  <text x="630" y="46" text-anchor="middle" fill="#fff" font-weight="bold">5. Neural</text>
+  <text x="630" y="61" text-anchor="middle" fill="#fff" font-weight="bold">network</text>
+  <text x="630" y="80" text-anchor="middle" fill="#fff" font-size="9.5">T, BrdU or EdU?</text>
+  <path d="M541 157 C 600 157, 630 140, 630 100" fill="none" stroke="#555" stroke-width="1.6" marker-end="url(#ar)"/>
+  <rect x="566" y="132" width="128" height="50" rx="7" fill="#2a9d8f"/>
+  <text x="630" y="152" text-anchor="middle" fill="#fff" font-weight="bold">6. Write</text>
+  <text x="630" y="168" text-anchor="middle" fill="#fff" font-size="9.5">.detect file</text>
+  <line x1="660" y1="98" x2="660" y2="130" stroke="#555" stroke-width="1.6" marker-end="url(#ar)"/>
+</svg>
