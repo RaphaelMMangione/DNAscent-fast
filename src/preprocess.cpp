@@ -8,6 +8,7 @@
 #include "core.h"
 #include "pod5_format/c_api.h"
 #include "scrappie/event_detection.h"
+#include <deque>
 #include <cmath>
 #include <algorithm>
 #include <fstream>
@@ -159,8 +160,15 @@ namespace {
 
 struct Pod5Cache {
 	std::unordered_map<uint32_t, Pod5FileReader_t *> readers;
+	std::deque<uint32_t> order;  //opening order, oldest first
+	void closeAll(){
+		for (auto &kv : readers) pod5_close_and_free_reader(kv.second);
+		readers.clear(); order.clear();
+	}
 };
 thread_local Pod5Cache tl_pod5;
+//open pod5 files kept per worker thread; each costs one file descriptor (set from the open-file limit in main)
+unsigned pod5ReadersPerThread = 256;
 
 struct Scratch {
 	std::vector<int16_t> samples;
@@ -224,6 +232,7 @@ struct ReadData {
 }
 
 void pod5Init(){ pod5_init(); }
+void setPod5ReadersPerThread(unsigned n){ pod5ReadersPerThread = std::max(1u, n); }
 void pod5Terminate(){ pod5_terminate(); }
 
 //---------------------------------------------------------------- 1. CIGAR (parseCigar)
@@ -282,13 +291,29 @@ static void loadSignal(const Index &index, const IndexEntry &ie, int signalLengt
 	auto it = tl_pod5.readers.find(ie.fileId);
 	if (it != tl_pod5.readers.end()) file = it->second;
 	else{
-		if (tl_pod5.readers.size() >= 256){
-			for (auto &kv : tl_pod5.readers) pod5_close_and_free_reader(kv.second);
-			tl_pod5.readers.clear();
+		while (not tl_pod5.order.empty() and tl_pod5.readers.size() >= pod5ReadersPerThread){
+			pod5_close_and_free_reader(tl_pod5.readers[tl_pod5.order.front()]);
+			tl_pod5.readers.erase(tl_pod5.order.front());
+			tl_pod5.order.pop_front();
 		}
-		file = pod5_open_file(index.files[ie.fileId].c_str());
-		if (not file) throw std::runtime_error("failed to open pod5 " + index.files[ie.fileId] + ": " + pod5_get_error_string());
+		const std::string &path = index.files[ie.fileId];
+		file = pod5_open_file(path.c_str());
+		if (not file){
+			//out of file descriptors: free this thread's and retry once
+			tl_pod5.closeAll();
+			file = pod5_open_file(path.c_str());
+		}
+		if (not file){
+			//never skip reads silently because a pod5 file cannot be opened: stop the run
+			std::string err = pod5_get_error_string();
+			std::cerr << std::endl << "Error: cannot open pod5 file " << path << ": " << err << std::endl;
+			if (err.find("Too many open files") != std::string::npos)
+				std::cerr << "The limit on open files is too low; run 'ulimit -n 65536' in this terminal and restart." << std::endl;
+			std::cerr << "Stopping: no read was skipped because of this error, but the output is incomplete." << std::endl;
+			std::_Exit(1);
+		}
 		tl_pod5.readers[ie.fileId] = file;
+		tl_pod5.order.push_back(ie.fileId);
 	}
 
 	Pod5ReadRecordBatch_t *batch = nullptr;

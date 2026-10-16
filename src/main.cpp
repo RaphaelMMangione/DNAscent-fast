@@ -187,6 +187,25 @@ int main(int argc, char **argv){
 
 	if (argc < 2 or std::string(argv[1]) != "detect"){ std::cerr << "usage: DNAscent detect [options]\n" << help; return 1; }
 	Args args = parseArgs(argc, argv);
+
+	//each worker keeps the pod5 files it reads open (one file descriptor each). Terminals usually allow only 1024
+	//open files (soft limit) although much more is permitted (hard limit): raise the soft limit to the hard one,
+	//then cap the number of open pod5 files per thread so that the total always fits.
+	{
+		struct rlimit rl;
+		if (getrlimit(RLIMIT_NOFILE, &rl) == 0){
+			if (rl.rlim_cur < rl.rlim_max){
+				rl.rlim_cur = rl.rlim_max;
+				setrlimit(RLIMIT_NOFILE, &rl);
+				getrlimit(RLIMIT_NOFILE, &rl);
+			}
+			const unsigned long long avail = rl.rlim_cur == RLIM_INFINITY ? (1ull << 20) : (unsigned long long) rl.rlim_cur;
+			const unsigned long long reserve = 256;  //BAM, reference, outputs, CUDA, TensorFlow
+			const unsigned threads = std::max(1u, args.threads);
+			unsigned long long per = avail > reserve ? (avail - reserve) / threads : 1;
+			setPod5ReadersPerThread((unsigned) std::min<unsigned long long>(256, std::max<unsigned long long>(1, per)));
+		}
+	}
 	const std::string root = exeDir();
 	const bool useGPU = not args.gpus.empty();
 

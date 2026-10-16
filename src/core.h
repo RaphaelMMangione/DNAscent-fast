@@ -114,6 +114,8 @@ void appendFixed6(std::string &s, float x);
 void printPrepProfile();
 
 void pod5Init();
+//maximum number of pod5 files kept open by each worker thread
+void setPod5ReadersPerThread(unsigned n);
 void pod5Terminate();
 
 }
