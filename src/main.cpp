@@ -203,7 +203,9 @@ int main(int argc, char **argv){
 			const unsigned long long reserve = 256;  //BAM, reference, outputs, CUDA, TensorFlow
 			const unsigned threads = std::max(1u, args.threads);
 			unsigned long long per = avail > reserve ? (avail - reserve) / threads : 1;
-			setPod5ReadersPerThread((unsigned) std::min<unsigned long long>(256, std::max<unsigned long long>(1, per)));
+			unsigned cap = (unsigned) std::min<unsigned long long>(256, std::max<unsigned long long>(1, per));
+			if (envInt("DF_POD5_PER_THREAD", 0) > 0) cap = std::min<unsigned>(cap, envInt("DF_POD5_PER_THREAD", 0));
+			setPod5ReadersPerThread(cap);
 		}
 	}
 	const std::string root = exeDir();
