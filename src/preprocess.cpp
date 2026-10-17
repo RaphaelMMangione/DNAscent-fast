@@ -202,6 +202,57 @@ struct Scratch {
 };
 thread_local Scratch tl;
 
+//Scratch buffers grow to the largest read a thread has seen; in v1.1 they never shrank, so on a whole run each of
+//the 48 threads ended up holding GB-sized banded-alignment/Viterbi buffers for its longest read until the run was
+//OOM-killed. After each read, buffers above DF_SCRATCH_KEEP_MB (default 64 MB) are released.
+const size_t scratchKeepBytes = (size_t) (getenv("DF_SCRATCH_KEEP_MB") ? atol(getenv("DF_SCRATCH_KEEP_MB")) : 64) << 20;
+template<class T> void releaseIfLarge(std::vector<T> &v){ if (v.capacity() * sizeof(T) > scratchKeepBytes) std::vector<T>().swap(v); }
+struct ScratchTrim { ~ScratchTrim(){
+	releaseIfLarge(tl.samples);
+	releaseIfLarge(tl.raw);
+	releaseIfLarge(tl.evMean);
+	releaseIfLarge(tl.evRawBegin);
+	releaseIfLarge(tl.evRawEnd);
+	releaseIfLarge(tl.ranksQuery);
+	releaseIfLarge(tl.ranksRef);
+	releaseIfLarge(tl.bands);
+	releaseIfLarge(tl.xRev);
+	releaseIfLarge(tl.muQuery);
+	releaseIfLarge(tl.trace);
+	releaseIfLarge(tl.bandLL);
+	releaseIfLarge(tl.eventAlignment);
+	releaseIfLarge(tl.cleanedSignals);
+	releaseIfLarge(tl.signalBuffer);
+	releaseIfLarge(tl.cleanedRanks);
+	releaseIfLarge(tl.slopes);
+	releaseIfLarge(tl.tsx);
+	releaseIfLarge(tl.tsy);
+	releaseIfLarge(tl.intercepts);
+	releaseIfLarge(tl.radixHist);
+	releaseIfLarge(tl.radixCand);
+	releaseIfLarge(tl.queryToRef);
+	releaseIfLarge(tl.I_prev);
+	releaseIfLarge(tl.M_prev);
+	releaseIfLarge(tl.D_prev);
+	releaseIfLarge(tl.I_curr);
+	releaseIfLarge(tl.M_curr);
+	releaseIfLarge(tl.D_curr);
+	releaseIfLarge(tl.btI);
+	releaseIfLarge(tl.btM);
+	releaseIfLarge(tl.btD);
+	releaseIfLarge(tl.vKmerIdx);
+	releaseIfLarge(tl.vMu);
+	releaseIfLarge(tl.vMatch);
+	releaseIfLarge(tl.states);
+	releaseIfLarge(tl.snipMeans);
+	releaseIfLarge(tl.snipEvents);
+	releaseIfLarge(tl.apCount);
+	releaseIfLarge(tl.apSamples);
+	releaseIfLarge(tl.apQuery);
+	releaseIfLarge(tl.apCoord);
+	releaseIfLarge(tl.apKmerPos);
+} };
+
 struct Scalings { double shift, scale, eventsPerBase = 0.0; };
 
 //optional per-stage thread time (DF_PREP_PROF=1), summed over threads
@@ -1082,6 +1133,8 @@ static bool eventalign(ReadData &rd){
 //---------------------------------------------------------------- driver
 
 PrepResult preprocess(bam1_t *record, bam_hdr_t *hdr, const Index &index, const Reference &ref, Job &job){
+
+	ScratchTrim trimOnReturn;  //release oversized scratch buffers whatever the exit path
 
 	ReadData rd;
 	job.readID = bam_get_qname(record);
