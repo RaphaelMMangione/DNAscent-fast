@@ -168,7 +168,7 @@ struct Pod5Cache {
 };
 thread_local Pod5Cache tl_pod5;
 //open pod5 files kept per worker thread; each costs one file descriptor (set from the open-file limit in main)
-unsigned pod5ReadersPerThread = 256;
+unsigned pod5ReadersPerThread = 8;
 
 struct Scratch {
 	std::vector<int16_t> samples;

@@ -190,7 +190,10 @@ int main(int argc, char **argv){
 
 	//each worker keeps the pod5 files it reads open (one file descriptor each). Terminals usually allow only 1024
 	//open files (soft limit) although much more is permitted (hard limit): raise the soft limit to the hard one,
-	//then cap the number of open pod5 files per thread so that the total always fits.
+	//then cap the number of open pod5 files per thread so that the total always fits. The cap is 8: every open
+	//reader costs ~12 MB of memory plus page tables for its mapping, and with a coordinate-sorted BAM each thread
+	//touches every pod5 file, so 256 per thread (v1.1) reached 48 x 159 readers and ~95 GB on a whole run (OOM);
+	//8 per thread gave the same speed on a 593k-read test.
 	{
 		struct rlimit rl;
 		if (getrlimit(RLIMIT_NOFILE, &rl) == 0){
@@ -203,7 +206,7 @@ int main(int argc, char **argv){
 			const unsigned long long reserve = 256;  //BAM, reference, outputs, CUDA, TensorFlow
 			const unsigned threads = std::max(1u, args.threads);
 			unsigned long long per = avail > reserve ? (avail - reserve) / threads : 1;
-			unsigned cap = (unsigned) std::min<unsigned long long>(256, std::max<unsigned long long>(1, per));
+			unsigned cap = (unsigned) std::min<unsigned long long>(8, std::max<unsigned long long>(1, per));
 			if (envInt("DF_POD5_PER_THREAD", 0) > 0) cap = std::min<unsigned>(cap, envInt("DF_POD5_PER_THREAD", 0));
 			setPod5ReadersPerThread(cap);
 		}
