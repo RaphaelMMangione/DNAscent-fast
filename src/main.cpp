@@ -36,6 +36,7 @@
 #include <unistd.h>
 #include <limits.h>
 #include <sys/resource.h>
+#include <sys/stat.h>
 #ifdef __linux__
 #include <sys/syscall.h>
 #endif
@@ -57,7 +58,10 @@ static const char *help =
 "  -q,--quality     minimum mapping quality (default 20)\n"
 "  -l,--length      minimum reference span in bp (default 1000)\n"
 "  --prep-memory    GB of memory the threads share for very long reads (default: a quarter of the memory\n"
-"                   available to the job; reads that need more wait for each other)\n";
+"                   available to the job; reads that need more wait for each other)\n"
+"  --pod5-cache     GB of pod5 files read together (default: 60% of the memory available to the job). When the\n"
+"                   pod5 files are larger, reads are processed group of files by group, one pass over the BAM\n"
+"                   per group, so the files being read stay in the page cache. 0: one pass, no grouping\n";
 
 struct Args {
 	std::string bam, ref, index, out;
@@ -66,6 +70,7 @@ struct Args {
 	int batch = 16;
 	int minQ = 20, minL = 1000;
 	double prepMemoryGB = 0;   //0: default
+	double pod5CacheGB = -1;   //-1: default, 0: no grouping
 };
 
 static Args parseArgs(int argc, char **argv){
@@ -82,6 +87,7 @@ static Args parseArgs(int argc, char **argv){
 		else if (f == "-l" or f == "--length") a.minL = std::stoi(val());
 		else if (f == "--batch") a.batch = std::stoi(val());
 		else if (f == "--prep-memory") a.prepMemoryGB = std::stod(val());
+		else if (f == "--pod5-cache") a.pod5CacheGB = std::stod(val());
 		else if (f == "--GPU"){
 			std::stringstream ss(val());
 			std::string g;
@@ -376,9 +382,36 @@ int main(int argc, char **argv){
 
 	pod5Init();
 
+	//pod5 groups: reads are processed group of pod5 files by group, each group small enough for the page cache, so
+	//the pod5 files are read from memory instead of at random from disk (whole run: one pass per group over the BAM).
+	//--pod5-cache GB (default: 60% of the memory available to the job); 0 = no grouping.
+	int nGroups = 1;
+	std::vector<uint16_t> fileGroup(index.files.size(), 0);
+	{
+		const double cacheGB = args.pod5CacheGB >= 0 ? args.pod5CacheGB : 0.6 * memoryLimit() / (1ull << 30);
+		const unsigned long long cache = (unsigned long long) (cacheGB * (1ull << 30));
+		unsigned long long total = 0, inGroup = 0;
+		std::vector<unsigned long long> sizes(index.files.size(), 0);
+		for (size_t f = 0; f < index.files.size(); f++){ struct stat st; if (stat(index.files[f].c_str(), &st) == 0) sizes[f] = st.st_size; total += sizes[f]; }
+		if (cache > 0 and total > cache){
+			int g = 0;
+			for (size_t f = 0; f < index.files.size(); f++){   //files in index order (sorted by name), greedy
+				if (inGroup > 0 and inGroup + sizes[f] > cache){ g++; inGroup = 0; }
+				fileGroup[f] = (uint16_t) std::min(g, 0xfffe);
+				inGroup += sizes[f];
+			}
+			nGroups = std::min(g, 0xfffe) + 1;
+		}
+		std::cout << "pod5 files: " << index.files.size() << ", " << std::fixed << std::setprecision(0) << total / 1e9 << " GB";
+		if (nGroups > 1) std::cout << ", read in " << nGroups << " groups of at most " << cacheGB << " GB (--pod5-cache)";
+		std::cout << std::defaultfloat << std::endl;
+	}
+	const bool noShare = envInt("DF_NO_SHARE", 0);
+
 	//GPU pass size and queue bound, in positions (a pass needs ~5 kB of GPU memory per position)
 	const size_t gpuBatch = std::max(1, envInt("DF_GPU_BATCH", 262144));
-	Queue<bam1_t *> work(std::max(64u, 8 * args.threads));
+	//work items: the consecutive alignments of one read (one item per alignment with a coordinate-sorted BAM)
+	Queue<std::vector<bam1_t *>> work(std::max(64u, 8 * args.threads));
 	Queue<Job *> written;
 	GpuQueue gpuQueue(4 * gpuBatch * std::max<size_t>(1, gpuNets.size()));
 
@@ -444,12 +477,18 @@ int main(int argc, char **argv){
 #ifdef __linux__
 			setpriority(PRIO_PROCESS, (id_t) syscall(SYS_gettid), envInt("DF_WORKER_NICE", 5));
 #endif
-			bam1_t *rec;
+			std::vector<bam1_t *> item;
 			std::vector<Job *> one(1);
 			while (true){
 				auto tw0 = std::chrono::steady_clock::now();
-				if (not work.pop(rec)) break;
+				if (not work.pop(item)) break;
 				addTime(tWaitWork, secsSince(tw0));
+				//the alignments of one read in a row: the read's signal and events are computed once (DF_NO_SHARE=1: every time)
+				size_t maxBases = 0;
+				for (bam1_t *r : item) maxBases = std::max<size_t>(maxBases, r->core.l_qseq);
+				for (size_t k = 0; k < item.size(); k++){
+				bam1_t *rec = item[k];
+				setPrepContext(k + 1 < item.size() and not noShare, maxBases);
 				Job *job = new Job;
 				auto tp0 = std::chrono::steady_clock::now();
 				PrepResult pr = preprocess(rec, hdr, index, reference, *job);
@@ -479,16 +518,56 @@ int main(int argc, char **argv){
 					nCpu++;
 					written.push(job);
 				}
+				}
 			}
 		});
 	}
 
-	//reader
-	bam1_t *rec = bam_init1();
-	while (sam_read1(bam, hdr, rec) >= 0){
-		if (passesFilter(rec, args.minQ, args.minL)){ work.push(rec); rec = bam_init1(); }
+	//reader: one pass over the BAM per group of pod5 files (see pod5Groups); in each pass, only the alignments of reads
+	//in that group's files go to the workers, so the pod5 files being read fit in the page cache. Consecutive alignments
+	//of the same read form one work item.
+	{
+		std::vector<uint16_t> recGroup;   //per BAM record, from the first pass: its group, or NONE (filtered out)
+		const uint16_t NONE = 0xffff;
+		for (int g = 0; g < nGroups; g++){
+			htsFile *in = bam;
+			if (g > 0){
+				in = sam_open(args.bam.c_str(), "r");
+				if (not in){ std::cerr << "cannot open " << args.bam << std::endl; std::_Exit(1); }
+				bam_hdr_t *h = sam_hdr_read(in);
+				bam_hdr_destroy(h);
+			}
+			hts_set_threads(in, std::max(1, envInt("DF_BAM_THREADS", 8)));
+			auto tg0 = std::chrono::steady_clock::now();
+			size_t idx = 0, pushed = 0;
+			std::vector<bam1_t *> cur;
+			bam1_t *rec = bam_init1();
+			while (sam_read1(in, hdr, rec) >= 0){
+				uint16_t grp;
+				if (g == 0){
+					grp = NONE;
+					if (passesFilter(rec, args.minQ, args.minL)){
+						grp = 0;
+						if (nGroups > 1){   //the read's pod5 file (its parent's for a split read); a read missing from the index goes to the first pass
+							std::string fetch = bam_get_qname(rec);
+							if (uint8_t *pi = bam_aux_get(rec, "pi")){ std::string pv = bam_aux2Z(pi); if (not pv.empty()) fetch = pv; }
+							if (const IndexEntry *e = index.find(fetch)) grp = fileGroup[e->fileId];
+						}
+					}
+					if (nGroups > 1) recGroup.push_back(grp);
+				}
+				else grp = recGroup[idx];
+				idx++;
+				if (grp != g) continue;
+				if (not cur.empty() and strcmp(bam_get_qname(cur.back()), bam_get_qname(rec)) != 0){ work.push(std::move(cur)); cur.clear(); }
+				cur.push_back(rec); rec = bam_init1(); pushed++;
+			}
+			if (not cur.empty()) work.push(std::move(cur));
+			bam_destroy1(rec);
+			if (g > 0) hts_close(in);
+			if (stats) fprintf(stderr, "GROUP %d/%d: %zu alignments queued, BAM pass %.1f s\n", g + 1, nGroups, pushed, secsSince(tg0));
+		}
 	}
-	bam_destroy1(rec);
 	work.close();
 	mark("BAM read");
 	for (auto &t : workers) t.join();

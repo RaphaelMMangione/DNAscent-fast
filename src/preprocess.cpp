@@ -208,12 +208,32 @@ public:
 const size_t GATE_MIN = (size_t) 64 << 20;
 thread_local size_t tlGateHeld = 0;
 
+//Signal kept between consecutive alignments of the same read (see setPrepContext): the pod5 signal and its events
+//depend only on the read, so the next alignment reuses them. Valid while tlKeepSignal was set by the previous call.
+struct SignalKey {
+	bool valid = false;
+	uint32_t fileId = 0, batch = 0, row = 0;
+	int length = 0, trim = 0, start = 0;
+	bool split = false;
+	size_t etn = 0;
+	bool same(const SignalKey &o) const {
+		return valid and o.valid and o.fileId == fileId and o.batch == batch and o.row == row and o.length == length and o.trim == trim and o.start == start and o.split == split;
+	}
+};
+thread_local SignalKey tlSig;
+std::atomic<long> signalReused(0);
+thread_local bool tlKeepSignal = false;
+thread_local size_t tlItemMaxBases = 0;
+
 struct ScratchTrim { ~ScratchTrim(){
-	releaseIfLarge(tl.samples);
-	releaseIfLarge(tl.raw);
-	releaseIfLarge(tl.evMean);
-	releaseIfLarge(tl.evRawBegin);
-	releaseIfLarge(tl.evRawEnd);
+	if (not tlKeepSignal){   //the read's signal and events are no longer needed (else kept for its next alignment)
+		releaseIfLarge(tl.samples);
+		releaseIfLarge(tl.raw);
+		releaseIfLarge(tl.evMean);
+		releaseIfLarge(tl.evRawBegin);
+		releaseIfLarge(tl.evRawEnd);
+		tlSig.valid = false;
+	}
 	releaseIfLarge(tl.ranksQuery);
 	releaseIfLarge(tl.ranksRef);
 	releaseIfLarge(tl.bands);
@@ -252,7 +272,7 @@ struct ScratchTrim { ~ScratchTrim(){
 	releaseIfLarge(tl.apQuery);
 	releaseIfLarge(tl.apCoord);
 	releaseIfLarge(tl.apKmerPos);
-	if (tlGateHeld){ gate.release(tlGateHeld); tlGateHeld = 0; }   //after the buffers above are freed
+	if (tlGateHeld and not tlKeepSignal){ gate.release(tlGateHeld); tlGateHeld = 0; }   //after the buffers above are freed
 } };
 
 struct Scalings { double shift, scale, eventsPerBase = 0.0; };
@@ -286,6 +306,7 @@ struct ReadData {
 
 void pod5Init(){ pod5_init(); }
 void setPrepMemory(size_t bytes){ gate.setCapacity(bytes); }
+void setPrepContext(bool keepSignal, size_t itemMaxBases){ tlKeepSignal = keepSignal; tlItemMaxBases = itemMaxBases; }
 void setPod5ReadersPerThread(unsigned n){ pod5ReadersPerThread = std::max(1u, n); }
 void pod5Terminate(){ pod5_terminate(); }
 
@@ -385,7 +406,7 @@ static void loadSignal(const Index &index, const IndexEntry &ie, int signalLengt
 	//(possibly hard-clipped) sequence, banded alignment; per reference position, the samples kept for the CNN. The whole
 	//signal is used even by a hard-clipped supplementary alignment.
 	{
-		size_t need = count * 170 + basecallLen * 600 + refLen * (RAWDEPTH * sizeof(float) + 16);
+		size_t need = count * 170 + std::max(basecallLen, tlItemMaxBases) * 600 + refLen * (RAWDEPTH * sizeof(float) + 16);
 		if (need > GATE_MIN and not tlGateHeld) tlGateHeld = gate.acquire(need);
 	}
 	tl.samples.resize(count);
@@ -1297,10 +1318,18 @@ PrepResult preprocess(bam1_t *record, bam_hdr_t *hdr, const Index &index, const 
 	job.strand = rd.isReverse ? "rev" : "fwd";
 
 	try{
-		{ StageTimer st(ST_SIGNAL); loadSignal(index, *ie, signalLength, signalTrim, signalStartCoord, fetchID != job.readID, rd.basecall.size(), rd.refSeq.size()); }
-
+		SignalKey key;
+		key.valid = true; key.fileId = ie->fileId; key.batch = ie->batch; key.row = ie->row;
+		key.length = signalLength; key.trim = signalTrim; key.start = signalStartCoord; key.split = fetchID != job.readID;
 		size_t etn;
-		{ StageTimer st(ST_EVENTS); etn = detectEvents(); }
+		if (key.same(tlSig)){ etn = tlSig.etn; signalReused++; }   //same read as the previous alignment on this thread: signal and events reused
+		else{
+			tlSig.valid = false;
+			{ StageTimer st(ST_SIGNAL); loadSignal(index, *ie, signalLength, signalTrim, signalStartCoord, key.split, rd.basecall.size(), rd.refSeq.size()); }
+			{ StageTimer st(ST_EVENTS); etn = detectEvents(); }
+			key.etn = etn;
+			tlSig = key;
+		}
 		if (etn == 0) return {PrepStatus::FAILED, ""};
 
 		std::optional<StageTimer> stq(std::in_place, ST_SCALING);
@@ -1366,7 +1395,7 @@ void printPrepProfile(){
 	double tot = 0; for (auto &x : stageNs) tot += x.load();
 	fprintf(stderr, "PREP thread-s:");
 	for (int i = 0; i < ST_N; i++) fprintf(stderr, " %s %.1f (%.0f%%) |", stageNames[i], stageNs[i] / 1e9, 100.0 * stageNs[i] / tot);
-	fprintf(stderr, "\n");
+	fprintf(stderr, " signal reused for %ld alignments\n", signalReused.load());
 }
 
 //appends std::to_string(x) for a float x, i.e. printf("%f", (double) x): the exact binary value

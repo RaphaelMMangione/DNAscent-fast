@@ -126,6 +126,9 @@ void printPrepProfile();
 void pod5Init();
 //memory budget shared by the threads for very long reads (see MemoryGate in preprocess.cpp)
 void setPrepMemory(size_t bytes);
+//before each preprocess() call of a worker: keepSignal = another alignment of the same read follows on this thread
+//(its signal and events are then kept and reused); itemMaxBases = longest sequence among the read's alignments
+void setPrepContext(bool keepSignal, size_t itemMaxBases);
 //maximum number of pod5 files kept open by each worker thread
 void setPod5ReadersPerThread(unsigned n);
 void pod5Terminate();
