@@ -19,7 +19,9 @@
 #include <chrono>
 #include <optional>
 #include <charconv>
+#if defined(__x86_64__)
 #include <immintrin.h>
+#endif
 
 namespace df {
 
@@ -434,6 +436,82 @@ static Scalings quantileScaling(){
 
 //---------------------------------------------------------------- 5. adaptive banded alignment (nanopolish, via DNAscent)
 
+struct BandConsts { double sigma, emitConst, step, stay, skip; };
+
+#if defined(__x86_64__)
+//CPU features, read once: one binary uses AVX-512 where the node has it and AVX2 elsewhere
+//DF_NO_AVX512=1 forces the AVX2 path (tests)
+static const bool cpuHasAvx512 = __builtin_cpu_supports("avx512f") and __builtin_cpu_supports("avx512vl") and __builtin_cpu_supports("avx512bw")
+                                  and not (getenv("DF_NO_AVX512") and atoi(getenv("DF_NO_AVX512")));
+static const bool cpuHasAvx2 = __builtin_cpu_supports("avx2");
+
+//Banded-alignment cells [offset, max_offset) of one band, several at a time; returns the first cell not done.
+//Every lane does the scalar loop's operations, in the same order and types (results are bit-identical).
+__attribute__((target("avx512f,avx512vl,avx512bw")))
+static int bandFillAvx512(const BandConsts &bc, const double *xr, const double *mq, const float *prev, const float *prev2, float *cur, uint8_t *ctr,
+                          int offset, int max_offset, int dU, int dL, int dD){
+	const uint8_t FROM_U = 1, FROM_L = 2;
+	const __m512d vSigma = _mm512_set1_pd(bc.sigma), vC = _mm512_set1_pd(bc.emitConst);
+	const __m512d vStep = _mm512_set1_pd(bc.step), vStay = _mm512_set1_pd(bc.stay), vSkip = _mm512_set1_pd(bc.skip);
+	const __m256 vHalf = _mm256_set1_ps(-0.5f);
+	const __m256i vU = _mm256_set1_epi32(FROM_U), vL = _mm256_set1_epi32(FROM_L);
+	for (; offset + 8 <= max_offset; offset += 8){
+		__m512d x = _mm512_loadu_pd(xr + offset), mu = _mm512_loadu_pd(mq + offset);
+		__m256 a = _mm512_cvtpd_ps(_mm512_div_pd(_mm512_sub_pd(x, mu), vSigma));
+		__m256 sq = _mm256_mul_ps(_mm256_mul_ps(vHalf, a), a);
+		__m512d em = _mm512_cvtps_pd(_mm512_cvtpd_ps(_mm512_add_pd(vC, _mm512_cvtps_pd(sq))));
+		__m256 up = _mm256_loadu_ps(prev + offset + dU);
+		__m256 left = _mm256_loadu_ps(prev + offset + dL);
+		__m256 diag = _mm256_loadu_ps(prev2 + offset + dD);
+		__m256 sd = _mm512_cvtpd_ps(_mm512_add_pd(_mm512_add_pd(_mm512_cvtps_pd(diag), vStep), em));
+		__m256 su = _mm512_cvtpd_ps(_mm512_add_pd(_mm512_add_pd(_mm512_cvtps_pd(up), vStay), em));
+		__m256 sl = _mm512_cvtpd_ps(_mm512_add_pd(_mm512_cvtps_pd(left), vSkip));
+		__m256 mx = sd;
+		__m256i from = _mm256_setzero_si256();  //FROM_D
+		mx = _mm256_blendv_ps(mx, su, _mm256_cmp_ps(su, mx, _CMP_GT_OQ));
+		from = _mm256_blendv_epi8(from, vU, _mm256_castps_si256(_mm256_cmp_ps(mx, su, _CMP_EQ_OQ)));
+		mx = _mm256_blendv_ps(mx, sl, _mm256_cmp_ps(sl, mx, _CMP_GT_OQ));
+		from = _mm256_blendv_epi8(from, vL, _mm256_castps_si256(_mm256_cmp_ps(mx, sl, _CMP_EQ_OQ)));
+		_mm256_storeu_ps(cur + offset, mx);
+		_mm_storel_epi64((__m128i *) (ctr + offset), _mm256_cvtepi32_epi8(from));
+	}
+	return offset;
+}
+
+//the same, 4 cells at a time with AVX2
+__attribute__((target("avx2")))
+static int bandFillAvx2(const BandConsts &bc, const double *xr, const double *mq, const float *prev, const float *prev2, float *cur, uint8_t *ctr,
+                        int offset, int max_offset, int dU, int dL, int dD){
+	const __m256d vSigma = _mm256_set1_pd(bc.sigma), vC = _mm256_set1_pd(bc.emitConst);
+	const __m256d vStep = _mm256_set1_pd(bc.step), vStay = _mm256_set1_pd(bc.stay), vSkip = _mm256_set1_pd(bc.skip);
+	const __m128 vHalf = _mm_set1_ps(-0.5f);
+	const __m128i vU = _mm_set1_epi32(1), vL = _mm_set1_epi32(2);
+	for (; offset + 4 <= max_offset; offset += 4){
+		__m256d x = _mm256_loadu_pd(xr + offset), mu = _mm256_loadu_pd(mq + offset);
+		__m128 a = _mm256_cvtpd_ps(_mm256_div_pd(_mm256_sub_pd(x, mu), vSigma));
+		__m128 sq = _mm_mul_ps(_mm_mul_ps(vHalf, a), a);
+		__m256d em = _mm256_cvtps_pd(_mm256_cvtpd_ps(_mm256_add_pd(vC, _mm256_cvtps_pd(sq))));
+		__m128 up = _mm_loadu_ps(prev + offset + dU);
+		__m128 left = _mm_loadu_ps(prev + offset + dL);
+		__m128 diag = _mm_loadu_ps(prev2 + offset + dD);
+		__m128 sd = _mm256_cvtpd_ps(_mm256_add_pd(_mm256_add_pd(_mm256_cvtps_pd(diag), vStep), em));
+		__m128 su = _mm256_cvtpd_ps(_mm256_add_pd(_mm256_add_pd(_mm256_cvtps_pd(up), vStay), em));
+		__m128 sl = _mm256_cvtpd_ps(_mm256_add_pd(_mm256_cvtps_pd(left), vSkip));
+		__m128 mx = sd;
+		__m128i from = _mm_setzero_si128();  //FROM_D
+		mx = _mm_blendv_ps(mx, su, _mm_cmp_ps(su, mx, _CMP_GT_OQ));
+		from = _mm_blendv_epi8(from, vU, _mm_castps_si128(_mm_cmp_ps(mx, su, _CMP_EQ_OQ)));
+		mx = _mm_blendv_ps(mx, sl, _mm_cmp_ps(sl, mx, _CMP_GT_OQ));
+		from = _mm_blendv_epi8(from, vL, _mm_castps_si128(_mm_cmp_ps(mx, sl, _CMP_EQ_OQ)));
+		_mm_storeu_ps(cur + offset, mx);
+		__m128i b = _mm_packus_epi16(_mm_packs_epi32(from, from), _mm_setzero_si128());   //4 x int32 (0..2) -> 4 bytes
+		int32_t four = _mm_cvtsi128_si32(b);
+		memcpy(ctr + offset, &four, 4);
+	}
+	return offset;
+}
+#endif
+
 static bool bandedAlign(ReadData &rd, const std::vector<int> &queryToRef){
 
 	const size_t n_events = tl.evMean.size();
@@ -541,37 +619,16 @@ static bool bandedAlign(ReadData &rd, const std::vector<int> &queryToRef){
 		//neighbours are at a fixed shift along the band (|shift| <= 1, within PAD)
 		const int dU = pE - llE + 1, dL = llK - 1 - pK, dD = llK - 1 - p2K;
 		int offset = min_offset;
-#ifdef __AVX512F__
-		//8 cells at a time: every lane does the scalar loop's operations, in the same order and types
+		//vectorised cells (AVX-512 or AVX2, chosen at run time), then the scalar loop for the rest
 		{
-			const __m512d vSigma = _mm512_set1_pd(sigma), vC = _mm512_set1_pd(emitConst);
-			const __m512d vStep = _mm512_set1_pd(lp_step), vStay = _mm512_set1_pd(lp_stay), vSkip = _mm512_set1_pd(lp_skip);
-			const __m256 vHalf = _mm256_set1_ps(-0.5f);
-			const __m256i vU = _mm256_set1_epi32(FROM_U), vL = _mm256_set1_epi32(FROM_L);
+			BandConsts bc{sigma, emitConst, lp_step, lp_stay, lp_skip};
 			const double *xr = tl.xRev.data() + (n_events - 1 - llE);
 			const double *mq = tl.muQuery.data() + llK;
-			for (; offset + 8 <= max_offset; offset += 8){
-				__m512d x = _mm512_loadu_pd(xr + offset), mu = _mm512_loadu_pd(mq + offset);
-				__m256 a = _mm512_cvtpd_ps(_mm512_div_pd(_mm512_sub_pd(x, mu), vSigma));
-				__m256 sq = _mm256_mul_ps(_mm256_mul_ps(vHalf, a), a);
-				__m512d em = _mm512_cvtps_pd(_mm512_cvtpd_ps(_mm512_add_pd(vC, _mm512_cvtps_pd(sq))));
-				__m256 up = _mm256_loadu_ps(prev + offset + dU);
-				__m256 left = _mm256_loadu_ps(prev + offset + dL);
-				__m256 diag = _mm256_loadu_ps(prev2 + offset + dD);
-				__m256 sd = _mm512_cvtpd_ps(_mm512_add_pd(_mm512_add_pd(_mm512_cvtps_pd(diag), vStep), em));
-				__m256 su = _mm512_cvtpd_ps(_mm512_add_pd(_mm512_add_pd(_mm512_cvtps_pd(up), vStay), em));
-				__m256 sl = _mm512_cvtpd_ps(_mm512_add_pd(_mm512_cvtps_pd(left), vSkip));
-				__m256 mx = sd;
-				__m256i from = _mm256_setzero_si256();  //FROM_D
-				mx = _mm256_blendv_ps(mx, su, _mm256_cmp_ps(su, mx, _CMP_GT_OQ));
-				from = _mm256_blendv_epi8(from, vU, _mm256_castps_si256(_mm256_cmp_ps(mx, su, _CMP_EQ_OQ)));
-				mx = _mm256_blendv_ps(mx, sl, _mm256_cmp_ps(sl, mx, _CMP_GT_OQ));
-				from = _mm256_blendv_epi8(from, vL, _mm256_castps_si256(_mm256_cmp_ps(mx, sl, _CMP_EQ_OQ)));
-				_mm256_storeu_ps(cur + offset, mx);
-				_mm_storel_epi64((__m128i *) (ctr + offset), _mm256_cvtepi32_epi8(from));
-			}
-		}
+#if defined(__x86_64__)
+			if (cpuHasAvx512) offset = bandFillAvx512(bc, xr, mq, prev, prev2, cur, ctr, offset, max_offset, dU, dL, dD);
+			else if (cpuHasAvx2) offset = bandFillAvx2(bc, xr, mq, prev, prev2, cur, ctr, offset, max_offset, dU, dL, dD);
 #endif
+		}
 		for (; offset < max_offset; ++offset){
 			int event_idx = llE - offset;
 			int kmer_idx = llK + offset;
@@ -807,6 +864,90 @@ static HMMConsts hmmConsts(double eventsPerBase){
 #define PICK3(a,b,c) do{ PICK2(a,b); if (lnGT((c), best)){ best = (c); arg = 2; } }while(0)
 #define PICK4(a,b,c,d) do{ PICK3(a,b,c); if (lnGT((d), best)){ best = (d); arg = 3; } }while(0)
 
+#if defined(__x86_64__)
+__attribute__((target("avx512f,avx512vl,avx512bw")))
+static inline void pickAvx512(__m512d &bst, __m512i &ag, __m512d b, int64_t code){
+	__mmask8 m = _mm512_cmp_pd_mask(b, b, _CMP_ORD_Q) & (_mm512_cmp_pd_mask(bst, bst, _CMP_UNORD_Q) | _mm512_cmp_pd_mask(b, bst, _CMP_GT_OQ));
+	bst = _mm512_mask_blend_pd(m, bst, b);
+	ag = _mm512_mask_blend_epi64(m, ag, _mm512_set1_epi64(code));
+}
+__attribute__((target("avx2")))
+static inline void pickAvx2(__m256d &bst, __m256d &ag, __m256d b, double code){
+	__m256d m = _mm256_and_pd(_mm256_cmp_pd(b, b, _CMP_ORD_Q), _mm256_or_pd(_mm256_cmp_pd(bst, bst, _CMP_UNORD_Q), _mm256_cmp_pd(b, bst, _CMP_GT_OQ)));
+	bst = _mm256_blendv_pd(bst, b, m);
+	ag = _mm256_blendv_pd(ag, _mm256_set1_pd(code), m);
+}
+__attribute__((target("avx2")))
+static inline void store4Avx2(uint8_t *dst, __m256d ag){   //argmax codes 0..3 held as doubles -> 4 bytes
+	__m128i v = _mm256_cvtpd_epi32(ag);
+	v = _mm_packus_epi16(_mm_packs_epi32(v, v), _mm_setzero_si128());
+	int32_t four = _mm_cvtsi128_si32(v);
+	memcpy(dst, &four, 4);
+}
+
+//Viterbi states [i, n) of one column for I and M, several at a time; returns the first state not done.
+//lnGT(b, best) = !isnan(b) && (isnan(best) || b > best), first maximum kept: same result as the scalar PICK2/PICK4.
+__attribute__((target("avx512f,avx512vl,avx512bw")))
+static size_t viterbiColAvx512(const HMMConsts &h, double insProb, const double *match, const double *I_prev, const double *M_prev, const double *D_prev,
+                               double *I_curr, double *M_curr, uint8_t *bI, uint8_t *bM, size_t i, size_t n){
+	const __m512d cI2I = _mm512_set1_pd(h.internalI2I), cM12I = _mm512_set1_pd(h.internalM12I), cIns = _mm512_set1_pd(insProb);
+	const __m512d cI2M1 = _mm512_set1_pd(h.externalI2M1), cExtM = _mm512_set1_pd(h.externalM12M1);
+	const __m512d cIntM = _mm512_set1_pd(h.internalM12M1), cD2M1 = _mm512_set1_pd(h.externalD2M1);
+	auto pick = pickAvx512;
+	for (; i + 8 <= n; i += 8){
+		__m512d mp = _mm512_loadu_pd(match + i);
+		__m512d Ip = _mm512_loadu_pd(&I_prev[i]), Mp = _mm512_loadu_pd(&M_prev[i]);
+		__m512d Ip1 = _mm512_loadu_pd(&I_prev[i-1]), Mp1 = _mm512_loadu_pd(&M_prev[i-1]), Dp1 = _mm512_loadu_pd(&D_prev[i-1]);
+
+		__m512d bst = _mm512_add_pd(_mm512_add_pd(Ip, cI2I), cIns);
+		__m512i ag = _mm512_setzero_si512();
+		pick(bst, ag, _mm512_add_pd(_mm512_add_pd(Mp, cM12I), cIns), 1);
+		_mm512_storeu_pd(&I_curr[i], bst);
+		_mm_storel_epi64((__m128i *) (bI + i), _mm512_cvtepi64_epi8(ag));
+
+		bst = _mm512_add_pd(_mm512_add_pd(Ip1, cI2M1), mp);
+		ag = _mm512_setzero_si512();
+		pick(bst, ag, _mm512_add_pd(_mm512_add_pd(Mp1, cExtM), mp), 1);
+		pick(bst, ag, _mm512_add_pd(_mm512_add_pd(Mp, cIntM), mp), 2);
+		pick(bst, ag, _mm512_add_pd(_mm512_add_pd(Dp1, cD2M1), mp), 3);
+		_mm512_storeu_pd(&M_curr[i], bst);
+		_mm_storel_epi64((__m128i *) (bM + i), _mm512_cvtepi64_epi8(ag));
+	}
+	return i;
+}
+
+//the same, 4 states at a time with AVX2
+__attribute__((target("avx2")))
+static size_t viterbiColAvx2(const HMMConsts &h, double insProb, const double *match, const double *I_prev, const double *M_prev, const double *D_prev,
+                             double *I_curr, double *M_curr, uint8_t *bI, uint8_t *bM, size_t i, size_t n){
+	const __m256d cI2I = _mm256_set1_pd(h.internalI2I), cM12I = _mm256_set1_pd(h.internalM12I), cIns = _mm256_set1_pd(insProb);
+	const __m256d cI2M1 = _mm256_set1_pd(h.externalI2M1), cExtM = _mm256_set1_pd(h.externalM12M1);
+	const __m256d cIntM = _mm256_set1_pd(h.internalM12M1), cD2M1 = _mm256_set1_pd(h.externalD2M1);
+	auto pick = pickAvx2;
+	auto store4 = store4Avx2;
+	for (; i + 4 <= n; i += 4){
+		__m256d mp = _mm256_loadu_pd(match + i);
+		__m256d Ip = _mm256_loadu_pd(&I_prev[i]), Mp = _mm256_loadu_pd(&M_prev[i]);
+		__m256d Ip1 = _mm256_loadu_pd(&I_prev[i-1]), Mp1 = _mm256_loadu_pd(&M_prev[i-1]), Dp1 = _mm256_loadu_pd(&D_prev[i-1]);
+
+		__m256d bst = _mm256_add_pd(_mm256_add_pd(Ip, cI2I), cIns);
+		__m256d ag = _mm256_setzero_pd();
+		pick(bst, ag, _mm256_add_pd(_mm256_add_pd(Mp, cM12I), cIns), 1.0);
+		_mm256_storeu_pd(&I_curr[i], bst);
+		store4(bI + i, ag);
+
+		bst = _mm256_add_pd(_mm256_add_pd(Ip1, cI2M1), mp);
+		ag = _mm256_setzero_pd();
+		pick(bst, ag, _mm256_add_pd(_mm256_add_pd(Mp1, cExtM), mp), 1.0);
+		pick(bst, ag, _mm256_add_pd(_mm256_add_pd(Mp, cIntM), mp), 2.0);
+		pick(bst, ag, _mm256_add_pd(_mm256_add_pd(Dp1, cD2M1), mp), 3.0);
+		_mm256_storeu_pd(&M_curr[i], bst);
+		store4(bM + i, ag);
+	}
+	return i;
+}
+#endif
+
 //fills tl.states with (label, position) in path order
 static void viterbi(const std::vector<double> &obs, const char *seq, size_t seqLen, const Scalings &sc, const HMMConsts &h){
 
@@ -860,37 +1001,10 @@ static void viterbi(const std::vector<double> &obs, const char *seq, size_t seqL
 		D_curr[0] = lnProd(NAN, h.externalM12D);
 
 		size_t i = 1;
-#ifdef __AVX512F__
-		//8 states at a time; lnGT(b, best) = !isnan(b) && (isnan(best) || b > best), first maximum kept
-		{
-			const __m512d cI2I = _mm512_set1_pd(h.internalI2I), cM12I = _mm512_set1_pd(h.internalM12I), cIns = _mm512_set1_pd(insProb);
-			const __m512d cI2M1 = _mm512_set1_pd(h.externalI2M1), cExtM = _mm512_set1_pd(h.externalM12M1);
-			const __m512d cIntM = _mm512_set1_pd(h.internalM12M1), cD2M1 = _mm512_set1_pd(h.externalD2M1);
-			auto pick = [](__m512d &bst, __m512i &ag, __m512d b, int64_t code){
-				__mmask8 m = _mm512_cmp_pd_mask(b, b, _CMP_ORD_Q) & (_mm512_cmp_pd_mask(bst, bst, _CMP_UNORD_Q) | _mm512_cmp_pd_mask(b, bst, _CMP_GT_OQ));
-				bst = _mm512_mask_blend_pd(m, bst, b);
-				ag = _mm512_mask_blend_epi64(m, ag, _mm512_set1_epi64(code));
-			};
-			for (; i + 8 <= n; i += 8){
-				__m512d mp = _mm512_loadu_pd(match + i);
-				__m512d Ip = _mm512_loadu_pd(&I_prev[i]), Mp = _mm512_loadu_pd(&M_prev[i]);
-				__m512d Ip1 = _mm512_loadu_pd(&I_prev[i-1]), Mp1 = _mm512_loadu_pd(&M_prev[i-1]), Dp1 = _mm512_loadu_pd(&D_prev[i-1]);
-
-				__m512d bst = _mm512_add_pd(_mm512_add_pd(Ip, cI2I), cIns);
-				__m512i ag = _mm512_setzero_si512();
-				pick(bst, ag, _mm512_add_pd(_mm512_add_pd(Mp, cM12I), cIns), 1);
-				_mm512_storeu_pd(&I_curr[i], bst);
-				_mm_storel_epi64((__m128i *) (bI + i), _mm512_cvtepi64_epi8(ag));
-
-				bst = _mm512_add_pd(_mm512_add_pd(Ip1, cI2M1), mp);
-				ag = _mm512_setzero_si512();
-				pick(bst, ag, _mm512_add_pd(_mm512_add_pd(Mp1, cExtM), mp), 1);
-				pick(bst, ag, _mm512_add_pd(_mm512_add_pd(Mp, cIntM), mp), 2);
-				pick(bst, ag, _mm512_add_pd(_mm512_add_pd(Dp1, cD2M1), mp), 3);
-				_mm512_storeu_pd(&M_curr[i], bst);
-				_mm_storel_epi64((__m128i *) (bM + i), _mm512_cvtepi64_epi8(ag));
-			}
-		}
+#if defined(__x86_64__)
+		//several states at a time (AVX-512 or AVX2, chosen at run time), then the scalar loop for the rest
+		if (cpuHasAvx512) i = viterbiColAvx512(h, insProb, match, I_prev.data(), M_prev.data(), D_prev.data(), I_curr.data(), M_curr.data(), bI, bM, i, n);
+		else if (cpuHasAvx2) i = viterbiColAvx2(h, insProb, match, I_prev.data(), M_prev.data(), D_prev.data(), I_curr.data(), M_curr.data(), bI, bM, i, n);
 #endif
 		for (; i < n; i++){
 
