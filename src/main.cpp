@@ -55,7 +55,9 @@ static const char *help =
 "  --GPU            GPU device(s), e.g. 0 or 0,1 (default: CPU only)\n"
 "  --batch          ignored (accepted for command-line compatibility)\n"
 "  -q,--quality     minimum mapping quality (default 20)\n"
-"  -l,--length      minimum reference span in bp (default 1000)\n";
+"  -l,--length      minimum reference span in bp (default 1000)\n"
+"  --prep-memory    GB of memory the threads share for very long reads (default: a quarter of the memory\n"
+"                   available to the job; reads that need more wait for each other)\n";
 
 struct Args {
 	std::string bam, ref, index, out;
@@ -63,6 +65,7 @@ struct Args {
 	std::vector<int> gpus;
 	int batch = 16;
 	int minQ = 20, minL = 1000;
+	double prepMemoryGB = 0;   //0: default
 };
 
 static Args parseArgs(int argc, char **argv){
@@ -78,6 +81,7 @@ static Args parseArgs(int argc, char **argv){
 		else if (f == "-q" or f == "--quality") a.minQ = std::stoi(val());
 		else if (f == "-l" or f == "--length") a.minL = std::stoi(val());
 		else if (f == "--batch") a.batch = std::stoi(val());
+		else if (f == "--prep-memory") a.prepMemoryGB = std::stod(val());
 		else if (f == "--GPU"){
 			std::stringstream ss(val());
 			std::string g;
@@ -136,6 +140,20 @@ static std::string exeDir(){
 	std::string p(buf);
 	p = p.substr(0, p.rfind('/'));          //bin
 	return p.substr(0, p.rfind('/'));       //project root
+}
+
+//memory this process may use: physical memory, or the cgroup limit when lower (SLURM jobs)
+static size_t memoryLimit(){
+	size_t phys = (size_t) sysconf(_SC_PHYS_PAGES) * (size_t) sysconf(_SC_PAGESIZE);
+	for (const char *f : {"/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"}){
+		std::ifstream in(f);
+		std::string v;
+		if (in >> v and not v.empty() and isdigit((unsigned char) v[0])){
+			unsigned long long lim = std::stoull(v);
+			if (lim > 0 and lim < phys) phys = lim;
+		}
+	}
+	return phys;
 }
 
 static int envInt(const char *name, int dflt){ const char *v = getenv(name); return v ? atoi(v) : dflt; }
@@ -260,6 +278,7 @@ int main(int argc, char **argv){
 	}
 	const std::string root = exeDir();
 	const bool useGPU = not args.gpus.empty();
+	setPrepMemory(args.prepMemoryGB > 0 ? (size_t) (args.prepMemoryGB * (1ull << 30)) : memoryLimit() / 4);
 
 #ifndef DF_WITH_CUDA
 	if (useGPU){ std::cerr << "this DNAscent_fast was built without GPU support (GPU=0): run it without --GPU" << std::endl; return 1; }

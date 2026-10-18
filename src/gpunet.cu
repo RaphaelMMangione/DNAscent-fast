@@ -365,59 +365,104 @@ GpuNet::~GpuNet(){
 	delete d;
 }
 
+size_t GpuNet::window(){
+	static const size_t w = std::max<size_t>(1024, getenv("DF_GPU_WINDOW") ? (size_t) atol(getenv("DF_GPU_WINDOW")) : 65536);
+	return w;
+}
+
 size_t GpuNet::span(const std::vector<Job *> &jobs){
 	size_t L = GAP;
-	for (const Job *j : jobs) L += j->N + GAP;
+	for (const Job *j : jobs) L += std::min(j->N, window() + 2 * RADIUS) + GAP;
 	return L;
+}
+
+//A read longer than window() positions is computed in windows of that many positions, each extended by RADIUS positions
+//on both sides (an output depends only on the positions within RADIUS of it) and placed in a pass as if it were a
+//read; only each window's centre is kept. This gives the values of the whole read at once while a pass, and so the
+//GPU memory, stays bounded (a 1.8 Mb read alone would need ~9 GB).
+namespace {
+struct Segment { Job *job; size_t b, f, s, e; float *dst; };   //computes [b, f), keeps [s, e) into dst
 }
 
 void GpuNet::runJobs(std::vector<Job *> &jobs){
 	auto t0 = std::chrono::steady_clock::now();
 	CUDA_CHECK(cudaSetDevice(d->device));
-	size_t L = span(jobs);
-	d->reserve(L);
+	static const bool timing = getenv("DF_GPUNET_TIMING") and atoi(getenv("DF_GPUNET_TIMING"));
 
-	//concatenate: GAP zero positions before, between and after the reads (only the gaps are zeroed,
-	//every read position is copied)
+	//segments: whole reads, or windows of long reads (their output is gathered in a host buffer)
+	std::vector<Segment> segs;
+	std::vector<std::vector<float>> longOut(jobs.size());
+	for (size_t i = 0; i < jobs.size(); i++){
+		Job *j = jobs[i];
+		if (j->N <= window() + 2 * RADIUS){ segs.push_back({j, 0, j->N, 0, j->N, nullptr}); continue; }
+		longOut[i].resize(j->N * 3);
+		for (size_t s0 = 0; s0 < j->N; s0 += window()){
+			size_t e0 = std::min(j->N, s0 + window());
+			segs.push_back({j, s0 >= RADIUS ? s0 - RADIUS : 0, std::min(j->N, e0 + RADIUS), s0, e0, longOut[i].data()});
+		}
+	}
+
+	//passes: as many segments as fit in the larger of the usual pass and one window
+	const size_t passCap = std::max(span(jobs), window() + 2 * RADIUS + 2 * GAP);
 	auto zeroGap = [&](size_t at){
 		std::memset(d->hValid + at, 0, GAP);
 		std::memset(d->hCore + at, 0, GAP * sizeof(float));
 		std::memset(d->hRes + at, 0, GAP * sizeof(float));
 		std::memset(d->hSig + at * RAWDEPTH, 0, GAP * RAWDEPTH * sizeof(float));
 	};
-	std::vector<size_t> offs; offs.reserve(jobs.size());
-	zeroGap(0);
-	size_t o = GAP;
-	for (Job *j : jobs){
-		offs.push_back(o);
-		std::memcpy(d->hCore + o, j->core.data(), j->N * sizeof(float));
-		std::memcpy(d->hRes + o, j->residual.data(), j->N * sizeof(float));
-		std::memcpy(d->hSig + o * RAWDEPTH, j->signal.data(), j->N * RAWDEPTH * sizeof(float));
-		std::memset(d->hValid + o, 1, j->N);
-		o += j->N;
-		zeroGap(o);
-		o += GAP;
+	double concatMs = 0, gpuMs = 0;
+	for (size_t first = 0; first < segs.size();){
+		size_t L = GAP, last = first;
+		while (last < segs.size() and (last == first or L + (segs[last].f - segs[last].b) + GAP <= passCap)){ L += segs[last].f - segs[last].b + GAP; last++; }
+		d->reserve(L);
+
+		//concatenate: GAP zero positions before, between and after the segments (only the gaps are zeroed,
+		//every segment position is copied)
+		auto tc = std::chrono::steady_clock::now();
+		std::vector<size_t> offs; offs.reserve(last - first);
+		zeroGap(0);
+		size_t o = GAP;
+		for (size_t k = first; k < last; k++){
+			const Segment &g = segs[k];
+			const size_t n = g.f - g.b;
+			offs.push_back(o);
+			std::memcpy(d->hCore + o, g.job->core.data() + g.b, n * sizeof(float));
+			std::memcpy(d->hRes + o, g.job->residual.data() + g.b, n * sizeof(float));
+			std::memcpy(d->hSig + o * RAWDEPTH, g.job->signal.data() + g.b * RAWDEPTH, n * RAWDEPTH * sizeof(float));
+			std::memset(d->hValid + o, 1, n);
+			o += n;
+			zeroGap(o);
+			o += GAP;
+		}
+		auto t1 = std::chrono::steady_clock::now();
+		concatMs += std::chrono::duration<double, std::milli>(t1 - tc).count();
+		cudaStream_t s = d->stream;
+		CUDA_CHECK(cudaMemcpyAsync(d->dSig, d->hSig, L * RAWDEPTH * sizeof(float), cudaMemcpyHostToDevice, s));
+		CUDA_CHECK(cudaMemcpyAsync(d->dCore, d->hCore, L * sizeof(float), cudaMemcpyHostToDevice, s));
+		CUDA_CHECK(cudaMemcpyAsync(d->dRes, d->hRes, L * sizeof(float), cudaMemcpyHostToDevice, s));
+		CUDA_CHECK(cudaMemcpyAsync(d->dValid, d->hValid, L, cudaMemcpyHostToDevice, s));
+		d->forward((int) L);
+		CUDA_CHECK(cudaMemcpyAsync(d->hOut, d->dOut, L * 3 * sizeof(float), cudaMemcpyDeviceToHost, s));
+		CUDA_CHECK(cudaStreamSynchronize(s));
+		d->collect();
+		gpuMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count();
+
+		for (size_t k = first; k < last; k++){
+			const Segment &g = segs[k];
+			const float *res = d->hOut + offs[k - first] * 3;
+			if (g.dst) std::memcpy(g.dst + g.s * 3, res + (g.s - g.b) * 3, (g.e - g.s) * 3 * sizeof(float));
+			else formatOutput(*g.job, res);
+		}
+		first = last;
 	}
-
-	static const bool timing = getenv("DF_GPUNET_TIMING") and atoi(getenv("DF_GPUNET_TIMING"));
-	auto t1 = std::chrono::steady_clock::now();
-	cudaStream_t s = d->stream;
-	CUDA_CHECK(cudaMemcpyAsync(d->dSig, d->hSig, L * RAWDEPTH * sizeof(float), cudaMemcpyHostToDevice, s));
-	CUDA_CHECK(cudaMemcpyAsync(d->dCore, d->hCore, L * sizeof(float), cudaMemcpyHostToDevice, s));
-	CUDA_CHECK(cudaMemcpyAsync(d->dRes, d->hRes, L * sizeof(float), cudaMemcpyHostToDevice, s));
-	CUDA_CHECK(cudaMemcpyAsync(d->dValid, d->hValid, L, cudaMemcpyHostToDevice, s));
-	d->forward((int) L);
-	CUDA_CHECK(cudaMemcpyAsync(d->hOut, d->dOut, L * 3 * sizeof(float), cudaMemcpyDeviceToHost, s));
-	CUDA_CHECK(cudaStreamSynchronize(s));
-	d->collect();
 	auto t2 = std::chrono::steady_clock::now();
-
-	for (size_t i = 0; i < jobs.size(); i++) formatOutput(*jobs[i], d->hOut + offs[i] * 3);
+	for (size_t i = 0; i < jobs.size(); i++) if (not longOut[i].empty()) formatOutput(*jobs[i], longOut[i].data());
 	if (timing){
 		auto t3 = std::chrono::steady_clock::now();
-		auto ms = [](std::chrono::steady_clock::time_point a, std::chrono::steady_clock::time_point b){ return std::chrono::duration<double, std::milli>(b - a).count(); };
-		fprintf(stderr, "gpunet: %zu reads, L=%zu: concat %.2f ms, gpu %.2f ms, format %.2f ms\n", jobs.size(), L, ms(t0, t1), ms(t1, t2), ms(t2, t3));
+		fprintf(stderr, "gpunet: %zu reads, %zu segments: concat %.2f ms, gpu %.2f ms, format %.2f ms\n", jobs.size(), segs.size(), concatMs, gpuMs,
+		        std::chrono::duration<double, std::milli>(t3 - t0).count() - concatMs - gpuMs);
 	}
+	(void) t2;
 }
 
 }

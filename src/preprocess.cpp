@@ -16,6 +16,8 @@
 #include <cstring>
 #include <iostream>
 #include <atomic>
+#include <mutex>
+#include <condition_variable>
 #include <chrono>
 #include <optional>
 #include <charconv>
@@ -183,6 +185,29 @@ thread_local Scratch tl;
 //OOM-killed. After each read, buffers above DF_SCRATCH_KEEP_MB (default 64 MB) are released.
 const size_t scratchKeepBytes = (size_t) (getenv("DF_SCRATCH_KEEP_MB") ? atol(getenv("DF_SCRATCH_KEEP_MB")) : 64) << 20;
 template<class T> void releaseIfLarge(std::vector<T> &v){ if (v.capacity() * sizeof(T) > scratchKeepBytes) std::vector<T>().swap(v); }
+//Memory gate for very long reads: preprocessing needs ~170 bytes per signal sample (a 1.7 Mb read: ~4 GB), mostly the banded
+//alignment; supplementary alignments are hard-clipped but still use the read's whole signal.
+//A read needing more than GATE_MIN reserves that amount from a budget shared by all threads before it starts,
+//and gives it back once its buffers are released, so long reads wait for each other instead of all allocating
+//at once (v1.2 reached 94 GB on 40 such reads with 48 threads). A read larger than the whole budget runs alone.
+class MemoryGate {
+	std::mutex m;
+	std::condition_variable cv;
+	size_t capacity = (size_t) 32 << 30, used = 0;
+public:
+	void setCapacity(size_t c){ std::lock_guard<std::mutex> l(m); capacity = std::max<size_t>(c, 1); }
+	size_t acquire(size_t n){
+		std::unique_lock<std::mutex> l(m);
+		n = std::min(n, capacity);
+		cv.wait(l, [&]{ return used == 0 or used + n <= capacity; });
+		used += n;
+		return n;
+	}
+	void release(size_t n){ { std::lock_guard<std::mutex> l(m); used -= n; } cv.notify_all(); }
+} gate;
+const size_t GATE_MIN = (size_t) 64 << 20;
+thread_local size_t tlGateHeld = 0;
+
 struct ScratchTrim { ~ScratchTrim(){
 	releaseIfLarge(tl.samples);
 	releaseIfLarge(tl.raw);
@@ -227,6 +252,7 @@ struct ScratchTrim { ~ScratchTrim(){
 	releaseIfLarge(tl.apQuery);
 	releaseIfLarge(tl.apCoord);
 	releaseIfLarge(tl.apKmerPos);
+	if (tlGateHeld){ gate.release(tlGateHeld); tlGateHeld = 0; }   //after the buffers above are freed
 } };
 
 struct Scalings { double shift, scale, eventsPerBase = 0.0; };
@@ -259,6 +285,7 @@ struct ReadData {
 }
 
 void pod5Init(){ pod5_init(); }
+void setPrepMemory(size_t bytes){ gate.setCapacity(bytes); }
 void setPod5ReadersPerThread(unsigned n){ pod5ReadersPerThread = std::max(1u, n); }
 void pod5Terminate(){ pod5_terminate(); }
 
@@ -312,7 +339,7 @@ static std::string querySequence(bam1_t *record){
 
 //---------------------------------------------------------------- 2. signal (pod5_getSignal)
 
-static void loadSignal(const Index &index, const IndexEntry &ie, int signalLength, int signalTrim, int signalStartCoord, bool split){
+static void loadSignal(const Index &index, const IndexEntry &ie, int signalLength, int signalTrim, int signalStartCoord, bool split, size_t basecallLen, size_t refLen){
 
 	Pod5FileReader_t *file;
 	auto it = tl_pod5.readers.find(ie.fileId);
@@ -353,6 +380,14 @@ static void loadSignal(const Index &index, const IndexEntry &ie, int signalLengt
 	}
 	size_t count = 0;
 	pod5_get_read_complete_sample_count(file, batch, ie.row, &count);
+	//working memory of this read's preprocessing, reserved before anything large is allocated: per signal sample 10 bytes
+	//(int16 + double) and ~0.25 events (~60 bytes with the event table, ~570 bytes of banded alignment); per base of the
+	//(possibly hard-clipped) sequence, banded alignment; per reference position, the samples kept for the CNN. The whole
+	//signal is used even by a hard-clipped supplementary alignment.
+	{
+		size_t need = count * 170 + basecallLen * 600 + refLen * (RAWDEPTH * sizeof(float) + 16);
+		if (need > GATE_MIN and not tlGateHeld) tlGateHeld = gate.acquire(need);
+	}
 	tl.samples.resize(count);
 	pod5_get_read_complete_signal(file, batch, ie.row, count, tl.samples.data());
 	pod5_free_read_batch(batch);
@@ -1262,7 +1297,7 @@ PrepResult preprocess(bam1_t *record, bam_hdr_t *hdr, const Index &index, const 
 	job.strand = rd.isReverse ? "rev" : "fwd";
 
 	try{
-		{ StageTimer st(ST_SIGNAL); loadSignal(index, *ie, signalLength, signalTrim, signalStartCoord, fetchID != job.readID); }
+		{ StageTimer st(ST_SIGNAL); loadSignal(index, *ie, signalLength, signalTrim, signalStartCoord, fetchID != job.readID, rd.basecall.size(), rd.refSeq.size()); }
 
 		size_t etn;
 		{ StageTimer st(ST_EVENTS); etn = detectEvents(); }

@@ -124,6 +124,8 @@ void appendFixed6(std::string &s, float x);
 void printPrepProfile();
 
 void pod5Init();
+//memory budget shared by the threads for very long reads (see MemoryGate in preprocess.cpp)
+void setPrepMemory(size_t bytes);
 //maximum number of pod5 files kept open by each worker thread
 void setPod5ReadersPerThread(unsigned n);
 void pod5Terminate();

@@ -21,6 +21,9 @@ namespace df {
 class GpuNet {
 public:
 	static constexpr unsigned GAP = 8;  //largest half kernel (17 / 2)
+	static constexpr size_t RADIUS = 124;      //receptive radius: conv1 1 + blocks 6 x (2 + 2 + 4 + 4 + 8) + conv2-4 3
+	//longer reads are computed in windows of this many positions (DF_GPU_WINDOW, default 65536)
+	static size_t window();
 
 	GpuNet(const std::string &weightsPath, int device);
 	~GpuNet();
@@ -30,7 +33,7 @@ public:
 	//runs the CNN on the jobs (one pass) and writes each job's formatted output
 	void runJobs(std::vector<Job *> &jobs);
 
-	//positions one pass of these jobs occupies, gaps included
+	//positions one pass of these jobs occupies, gaps included (long reads count as one window)
 	static size_t span(const std::vector<Job *> &jobs);
 
 private:
