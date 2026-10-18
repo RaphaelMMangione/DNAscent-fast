@@ -20,7 +20,7 @@ LIBS = third_party/htslib/libhts.a \
 	-lcublas -lcudart_static \
 	-lrt -ldl -llzma -lbz2 -lm -lz -lcurl -lcrypto
 
-OBJ = src/main.o src/preprocess.o src/cnn.o src/gpunet.o src/scrappie/event_detection.o src/scrappie/scrappie_common.o
+OBJ = src/main.o src/index.o src/preprocess.o src/cnn.o src/gpunet.o src/scrappie/event_detection.o src/scrappie/scrappie_common.o
 
 bin/DNAscent: $(OBJ)
 	$(CXX) -o $@ $(CXXFLAGS) $(OBJ) $(LIBS)

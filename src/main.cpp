@@ -213,7 +213,8 @@ int main(int argc, char **argv){
 		if (len != -1){ self[len] = 0; execv(self, argv); }
 	}
 
-	if (argc < 2 or std::string(argv[1]) != "detect"){ std::cerr << "usage: DNAscent detect [options]\n" << help; return 1; }
+	if (argc >= 2 and std::string(argv[1]) == "index") return indexMain(argc, argv);
+	if (argc < 2 or std::string(argv[1]) != "detect"){ std::cerr << "usage: DNAscent_fast detect [options]  or  DNAscent_fast index -f <pod5 directory> -o <index>\n" << help; return 1; }
 	Args args = parseArgs(argc, argv);
 
 	//each worker keeps the pod5 files it reads open (one file descriptor each). Terminals usually allow only 1024

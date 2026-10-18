@@ -70,11 +70,21 @@ struct IndexEntry {
 	uint32_t row;
 };
 
+//read ID -> pod5 file/batch/row. UUID read IDs are kept as two 64-bit numbers in a sorted array (~32 bytes per read,
+//so a whole run's index fits in memory), other IDs in a hash map.
 struct Index {
 	std::vector<std::string> files;
-	std::unordered_map<std::string, IndexEntry> entries;
 	void load(const std::string &path);
+	const IndexEntry *find(const std::string &readID) const;   //nullptr if missing
+	size_t size() const;
+	struct UuidEntry { uint64_t hi, lo; IndexEntry e; };
+private:
+	std::vector<UuidEntry> uuids;
+	std::unordered_map<std::string, IndexEntry> other;
 };
+
+//`DNAscent_fast index`
+int indexMain(int argc, char **argv);
 
 //everything the CNN needs for one read, plus what is needed to format its output
 struct Job {

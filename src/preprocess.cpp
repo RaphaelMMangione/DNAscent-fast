@@ -46,32 +46,6 @@ void PoreModel::load(const std::string &path){
 	for (auto &kv : byKmer) mean[kmerIndex(kv.first.c_str(), K)] = kv.second;
 }
 
-void Index::load(const std::string &path){
-
-	std::ifstream file(path);
-	if (not file.is_open()) throw std::runtime_error("cannot open index " + path);
-
-	std::unordered_map<std::string, uint32_t> fileIds;
-	std::string line;
-	while (std::getline(file, line)){
-		size_t t1 = line.find('\t');
-		size_t t2 = line.find('\t', t1 + 1);
-		size_t t3 = line.find('\t', t2 + 1);
-		if (t3 == std::string::npos) continue;
-		std::string fn = line.substr(t3 + 1);
-		auto it = fileIds.find(fn);
-		uint32_t id;
-		if (it == fileIds.end()){
-			id = files.size();
-			files.push_back(fn);
-			fileIds.emplace(fn, id);
-		}
-		else id = it->second;
-		IndexEntry e{id, (uint32_t) std::stoul(line.substr(t1 + 1, t2 - t1 - 1)), (uint32_t) std::stoul(line.substr(t2 + 1, t3 - t2 - 1))};
-		entries[line.substr(0, t1)] = e;
-	}
-}
-
 void Reference::load(const std::string &path){
 
 	std::ifstream file(path);
@@ -1161,8 +1135,8 @@ PrepResult preprocess(bam1_t *record, bam_hdr_t *hdr, const Index &index, const 
 		std::cerr << "Please check that the reference genome passed with -r matches the one used for alignment." << std::endl;
 		exit(1);
 	}
-	auto ie = index.entries.find(fetchID);
-	if (ie == index.entries.end()) return {PrepStatus::MISSING, "ReadID " + job.readID + " missing from index. Skipping."};
+	const IndexEntry *ie = index.find(fetchID);
+	if (not ie) return {PrepStatus::MISSING, "ReadID " + job.readID + " missing from index. Skipping."};
 	rd.refSeq = contig->second.substr(rd.refStart, rd.refEnd - rd.refStart);
 	rd.basecall = querySequence(record);
 	rd.isReverse = bam_is_rev(record);
@@ -1174,7 +1148,7 @@ PrepResult preprocess(bam1_t *record, bam_hdr_t *hdr, const Index &index, const 
 	job.strand = rd.isReverse ? "rev" : "fwd";
 
 	try{
-		{ StageTimer st(ST_SIGNAL); loadSignal(index, ie->second, signalLength, signalTrim, signalStartCoord, fetchID != job.readID); }
+		{ StageTimer st(ST_SIGNAL); loadSignal(index, *ie, signalLength, signalTrim, signalStartCoord, fetchID != job.readID); }
 
 		size_t etn;
 		{ StageTimer st(ST_EVENTS); etn = detectEvents(); }
