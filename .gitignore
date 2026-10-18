@@ -23,3 +23,5 @@ docs/internal/
 tools/reval.sh
 build/
 bin/DNAscent_portable
+bin/DNAscent_cpu
+bin/DNAscent_tf

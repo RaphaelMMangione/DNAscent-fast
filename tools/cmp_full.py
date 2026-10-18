@@ -1,8 +1,8 @@
 #full comparison of two .detect files: same reads (as a multiset of headers), same positions/kmers per read, max abs diff
-import sys, collections
+import sys, collections, gzip
 def load(p):
     reads=collections.defaultdict(list); cur=None; n=0
-    for line in open(p):
+    for line in (gzip.open(p, 'rt') if p.endswith('.gz') else open(p)):
         if line[0]=='#': continue
         if line[0]=='>': cur=[]; reads[line.rstrip('\n')].append(cur); continue
         f=line.rstrip('\n').split('\t'); cur.append((f[0],f[3],float(f[1]),float(f[2]))); n+=1

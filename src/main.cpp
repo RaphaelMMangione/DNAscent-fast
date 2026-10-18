@@ -11,8 +11,13 @@
 //----------------------------------------------------------
 
 #include "core.h"
+#ifdef DF_WITH_TF
 #include "cnn.h"
+#endif
+#ifdef DF_WITH_CUDA
 #include "gpunet.h"
+#endif
+#include "cpunet.h"
 #include "htslib/bgzf.h"
 #include <thread>
 #include <mutex>
@@ -31,7 +36,12 @@
 #include <unistd.h>
 #include <limits.h>
 #include <sys/resource.h>
+#ifdef __linux__
 #include <sys/syscall.h>
+#endif
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#endif
 
 using namespace df;
 
@@ -114,9 +124,15 @@ public:
 
 static std::string exeDir(){
 	char buf[PATH_MAX];
+#ifdef __APPLE__
+	uint32_t size = sizeof(buf);
+	char raw[PATH_MAX];
+	if (_NSGetExecutablePath(raw, &size) != 0 or not realpath(raw, buf)) return ".";
+#else
 	ssize_t n = readlink("/proc/self/exe", buf, sizeof(buf) - 1);
 	if (n <= 0) return ".";
 	buf[n] = 0;
+#endif
 	std::string p(buf);
 	p = p.substr(0, p.rfind('/'));          //bin
 	return p.substr(0, p.rfind('/'));       //project root
@@ -202,6 +218,7 @@ public:
 
 int main(int argc, char **argv){
 
+#ifdef DF_WITH_TF
 	//full-precision math as in DNAscent's main(): TF32 (GPU) and oneDNN (CPU) kernels change the CNN
 	//outputs by up to ~0.03. Both are read before main() runs, so re-exec with them set.
 	const char *onednn = getenv("TF_ENABLE_ONEDNN_OPTS"), *tf32 = getenv("NVIDIA_TF32_OVERRIDE");
@@ -212,6 +229,7 @@ int main(int argc, char **argv){
 		ssize_t len = readlink("/proc/self/exe", self, sizeof(self) - 1);
 		if (len != -1){ self[len] = 0; execv(self, argv); }
 	}
+#endif
 
 	if (argc >= 2 and std::string(argv[1]) == "index") return indexMain(argc, argv);
 	if (argc < 2 or std::string(argv[1]) != "detect"){ std::cerr << "usage: DNAscent_fast detect [options]  or  DNAscent_fast index -f <pod5 directory> -o <index>\n" << help; return 1; }
@@ -243,9 +261,14 @@ int main(int argc, char **argv){
 	const std::string root = exeDir();
 	const bool useGPU = not args.gpus.empty();
 
-	//without --GPU, TensorFlow runs the CNN and must not touch the GPUs; with --GPU it is not used
+#ifndef DF_WITH_CUDA
+	if (useGPU){ std::cerr << "this DNAscent_fast was built without GPU support (GPU=0): run it without --GPU" << std::endl; return 1; }
+#endif
+#ifdef DF_WITH_TF
+	//without --GPU, TensorFlow (DF_CPU_TF=1) must not touch the GPUs
 	if (not useGPU) setenv("CUDA_VISIBLE_DEVICES", "", 1);
 	setenv("TF_CPP_MIN_LOG_LEVEL", envInt("DF_TF_LOG", 0) ? "0" : "2", 0);
+#endif
 
 	auto tStart = std::chrono::steady_clock::now();
 	//phase timestamps for DF_STATS
@@ -265,14 +288,33 @@ int main(int argc, char **argv){
 	std::cout << "ok." << std::endl;
 
 	//CNN: CUDA network on each GPU (several streams per GPU), or the TensorFlow model on the CPU
+#ifdef DF_WITH_CUDA
 	std::vector<std::unique_ptr<GpuNet>> gpuNets;
 	const int streamsPerGpu = std::max(1, envInt("DF_GPU_STREAMS", 2));
 	for (int g : args.gpus)
 		for (int s = 0; s < streamsPerGpu; s++) gpuNets.emplace_back(new GpuNet(root + "/models/detect_BrdUEdU_r10_4_1.dfw", g));
+#else
+	struct NoGpu { void runJobs(std::vector<Job *> &){} };
+	std::vector<std::unique_ptr<NoGpu>> gpuNets;
+#endif
 	mark("reference loaded");
+	//without --GPU: our CPU network (in a TF=1 build, DF_CPU_TF=1 runs the TensorFlow model instead, for comparisons)
+#ifdef DF_WITH_TF
+	const bool cpuTF = envInt("DF_CPU_TF", 0);
 	Model cpuModel;
-	if (not useGPU)
-		cpuModel = loadModel(root + "/dnn_models/detect_model_BrdUEdU_DNAr10_4_1/", "serving_default_input_1", "serving_default_input_2", "serving_default_input_3", Device::CPU, 0, args.threads);
+#else
+	const bool cpuTF = false;
+#endif
+	std::unique_ptr<CpuNet> cpuNet;
+	if (not useGPU){
+#ifdef DF_WITH_TF
+		if (cpuTF) cpuModel = loadModel(root + "/dnn_models/detect_model_BrdUEdU_DNAr10_4_1/", "serving_default_input_1", "serving_default_input_2", "serving_default_input_3", Device::CPU, 0, args.threads);
+#endif
+		if (not cpuTF){
+			cpuNet.reset(new CpuNet(root + "/models/detect_BrdUEdU_r10_4_1.dfw"));
+			if (stats) fprintf(stderr, "CPU network: %s\n", cpuNet->name());
+		}
+	}
 
 	mark("CNN ready");
 	//output + log
@@ -380,7 +422,9 @@ int main(int argc, char **argv){
 		workers.emplace_back([&](){
 			//lower priority than the GPU dispatchers and TF's GPU threads, so a saturated CPU
 			//never delays feeding the GPU
+#ifdef __linux__
 			setpriority(PRIO_PROCESS, (id_t) syscall(SYS_gettid), envInt("DF_WORKER_NICE", 5));
+#endif
 			bam1_t *rec;
 			std::vector<Job *> one(1);
 			while (true){
@@ -407,7 +451,10 @@ int main(int argc, char **argv){
 				else{
 					one[0] = job;
 					auto tc0 = std::chrono::steady_clock::now();
-					runJobs(cpuModel, one);
+					if (cpuNet) cpuNet->run(*job);
+#ifdef DF_WITH_TF
+					else runJobs(cpuModel, one);
+#endif
 					addTime(tCpuCnn, secsSince(tc0));
 					posCpu += job->N;
 					nCpu++;
@@ -444,6 +491,7 @@ int main(int argc, char **argv){
 		        tPrep.load(), (long) nCpu, tCpuCnn.load(), (long long) posCpu, posCpu ? 1e6 * tCpuCnn.load() / posCpu : 0.0,
 		        (long) nGpu, (long) gpuPasses, tGpuRun.load(), (long long) posGpu, posGpu ? 1e6 * tGpuRun.load() / posGpu : 0.0);
 	printPrepProfile();
+	if (cpuNet) cpuNet->report();
 	out.close();
 	logfile.close();
 	pod5Terminate();

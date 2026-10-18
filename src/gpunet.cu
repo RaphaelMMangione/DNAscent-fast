@@ -13,6 +13,7 @@
 //----------------------------------------------------------
 
 #include "gpunet.h"
+#include "weights.h"
 #include <cuda_runtime.h>
 #include <cublas_v2.h>
 #include <cstdio>
@@ -154,33 +155,7 @@ __global__ void kDenseSoftmax(const float *x, const float *bias4, int L, float *
 }
 
 //----------------------------------------------------------
-// weights
-
-namespace {
-
-struct HostTensor { std::vector<int64_t> dims; std::vector<float> data; };
-
-std::map<std::string, HostTensor> readWeights(const std::string &path){
-	std::ifstream f(path, std::ios::binary);
-	if (not f) throw std::runtime_error("cannot open CNN weights " + path);
-	char magic[4]; f.read(magic, 4);
-	if (std::memcmp(magic, "DFW1", 4) != 0) throw std::runtime_error("not a DFW1 weights file: " + path);
-	uint32_t n; f.read((char *) &n, 4);
-	std::map<std::string, HostTensor> m;
-	for (uint32_t i = 0; i < n; i++){
-		uint32_t len; f.read((char *) &len, 4);
-		std::string name(len, 0); f.read(&name[0], len);
-		uint32_t nd; f.read((char *) &nd, 4);
-		HostTensor t; t.dims.resize(nd); f.read((char *) t.dims.data(), nd * 8);
-		size_t cnt = 1; for (auto d : t.dims) cnt *= d;
-		t.data.resize(cnt); f.read((char *) t.data.data(), cnt * 4);
-		if (not f) throw std::runtime_error("truncated weights file " + path);
-		m[name] = std::move(t);
-	}
-	return m;
-}
-
-}
+// weights (read with weights.h)
 
 struct Conv { int k = 0, cin = 0, cout = 0; float *w = nullptr, *bias = nullptr; };
 struct Sep { int k = 0, cin = 0, cout = 0; float *dw = nullptr, *pw = nullptr, *bias = nullptr; };
@@ -231,12 +206,7 @@ struct GpuNet::Impl {
 		allocs.push_back(p);
 		return p;
 	}
-	static const HostTensor &get(std::map<std::string, HostTensor> &w, const std::string &name, std::vector<int64_t> dims){
-		auto it = w.find(name);
-		if (it == w.end()) throw std::runtime_error("CNN weights: missing " + name);
-		if (it->second.dims != dims) throw std::runtime_error("CNN weights: unexpected shape for " + name);
-		return it->second;
-	}
+	static const HostTensor &get(std::map<std::string, HostTensor> &w, const std::string &name, std::vector<int64_t> dims){ return getWeight(w, name, dims); }
 	Conv conv(std::map<std::string, HostTensor> &w, const std::string &name, int k, int cin, int cout){
 		Conv c; c.k = k; c.cin = cin; c.cout = cout;
 		c.w = upload(get(w, name + ".kernel", {k, cin, cout}).data);
