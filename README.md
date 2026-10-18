@@ -30,7 +30,7 @@ and changes how the work is executed:
 
 | | Original DNAscent | DNAscent_fast |
 |---|---|---|
-| Neural network | TensorFlow 2.4, which cannot use recent GPUs (RTX 50xx), so it runs on the CPU | re-implemented in CUDA + cuBLAS (strict FP32) with the original weights; hundreds of reads per GPU pass |
+| Neural network | TensorFlow 2.4, which cannot use recent GPUs (RTX 50xx), so it runs on the CPU | re-implemented in CUDA + cuBLAS (strict FP32) with the original weights, hundreds of reads per GPU pass; on the CPU, re-implemented in C++ (no TensorFlow) |
 | Scheduling | batches of reads; every core waits for the slowest read of its batch | continuous pipeline: reader → workers → GPU → writer |
 | Alignment (banded + Viterbi) | one cell at a time | 8 independent cells at a time (AVX-512), bit-identical |
 | Error handling | one bad read aborts the whole run | the read is skipped and logged |
@@ -122,25 +122,31 @@ in total.
 
 ## Building
 
-Requirements: Linux, g++ (C++17), CUDA 12.8 (nvcc, cuBLAS) and an NVIDIA GPU. The `Makefile` targets compute capability 12.0 (RTX 50xx); add
-`-gencode` lines for other GPUs. The build links against libraries and models from an existing DNAscent build:
+Requirements: g++ (C++17) on Linux, or clang on macOS (CPU only); for the GPU, CUDA 12.x (nvcc, cuBLAS). The build links against
+libraries and models from an existing DNAscent build:
 
 | Link | Content |
 |---|---|
-| `tensorflow/` | TensorFlow C library (used only for the CPU-only mode) |
-| `dnn_models/` | DNAscent SavedModels (`detect_model_BrdUEdU_DNAr10_4_1`) |
 | `pore_models/` | DNAscent pore models (`r10.4.1_400bps.nucleotide.9mer.model`) |
 | `third_party/htslib`, `third_party/pod5-file-format` | built htslib and pod5 C++ libraries |
+| `tensorflow/`, `dnn_models/` | only for `make TF=1` (comparison with the original TensorFlow CPU model) |
 
 ```bash
-ln -s <dnascent_build>/tensorflow tensorflow
-ln -s <dnascent_build>/dnn_models dnn_models
 ln -s <dnascent_build>/pore_models pore_models
 mkdir -p third_party bin
 ln -s <dnascent_build>/htslib third_party/htslib
 ln -s <dnascent_build>/pod5-file-format third_party/pod5-file-format
-make
+make                                                     # this machine: native CPU code, GPU code for RTX 50xx
+make ARCH=x86-64-v3 CUDA_ARCHS="80 86 89 90 120" OUT=bin/DNAscent_portable   # one binary for a cluster
+make GPU=0 OUT=bin/DNAscent_cpu                          # CPU only (no CUDA), e.g. CPU nodes or macOS
 ```
+
+| Variable | Meaning |
+|---|---|
+| `ARCH` | CPU target: `native` (default) or e.g. `x86-64-v3` (any x86 CPU with AVX2). AVX-512 and AVX2 kernels are chosen at run time either way, with bit-identical results |
+| `CUDA_ARCHS` | GPU generations: 80 = A100, 86 = A40/RTX 30xx, 89 = L40/RTX 40xx, 90 = H100, 120 = RTX 50xx (default); PTX of the last one is added for newer GPUs |
+| `GPU` | `1` (default on Linux) or `0` (no CUDA) |
+| `TF` | `1` links TensorFlow so that `DF_CPU_TF=1` runs the original CPU model (comparisons only) |
 
 `-ffp-contract=off` and `--fmad=false` keep floating-point results identical to the original; do not remove them.
 The network weights (`models/detect_BrdUEdU_r10_4_1.dfw`) were exported from the DNAscent SavedModel with
@@ -149,24 +155,33 @@ The network weights (`models/detect_BrdUEdU_r10_4_1.dfw`) were exported from the
 ## Usage
 
 ```bash
-bin/DNAscent detect -b alignment.bam -r reference.fa -i index.dnascent -o output.detect -t 48 --GPU 0 -l 100 -q 0
+bin/DNAscent index -f pod5_directory -o index.dnascent
+bin/DNAscent detect -b alignment.bam -r reference.fa -i index.dnascent -o output.detect.gz -t 48 --GPU 0 -l 100 -q 0
 ```
 
-| Option | Meaning |
+`index` writes the same file as the original `DNAscent index -f` (pod5 only), on several threads (`-t`, default 8).
+
+| `detect` option | Meaning |
 |---|---|
-| `-b` | alignment BAM |
+| `-b` | alignment BAM, in any order. With alignments grouped by read (minimap2's output order, or `samtools sort -n`), each read's signal is processed once for all its alignments |
 | `-r` | reference FASTA |
-| `-i` | DNAscent index (built with the original `DNAscent index -f <pod5 folder>`) |
-| `-o` | output, must end in `.detect`; skipped and failed reads are listed in `<output>.detect.log` |
+| `-i` | DNAscent index |
+| `-o` | output, `.detect` or `.detect.gz` (compressed while written); skipped and failed reads are listed in `<output>.detect.log` |
 | `-t` | worker threads (number of hardware threads of the machine; half of it when two runs share it) |
-| `--GPU` | GPU(s) to use: `0`, `1` or `0,1`. Without `--GPU`, the network runs on the CPU (TensorFlow), ~2× faster than the original |
+| `--GPU` | GPU(s) to use: `0`, `1` or `0,1`. Without `--GPU`, the network runs on the CPU (own implementation, ~3× faster than TensorFlow) |
 | `-q`, `-l` | minimum mapping quality (default 20) and minimum mapped length (default 1000 bp) |
+| `--pod5-cache` | GB of pod5 files read together (default: 60% of the memory available to the job). When the pod5 files are larger, reads are processed group of pod5 files by group (one pass over the BAM per group), so the files being read stay in the page cache: one run on a whole sequencing run, no need to split the BAM per pod5 folder. `0`: no grouping |
+| `--prep-memory` | GB shared by the threads for very long reads (default: a quarter of the memory available to the job; the job's cgroup limit is used when there is one). Reads that need more wait for each other |
 | `--batch` | accepted for compatibility, ignored |
 
-Reads are written in completion order rather than input order. The `.detect` header reports `#Version 4.2.1-fast`.
+Reads are written in completion order rather than input order. The `.detect` header reports `#Version 4.2.1-fast` and names the columns
+(`#Columns` lines): one `>readID contig refStart refEnd strand` line per alignment, then `refPosition probEdU probBrdU 9mer` per thymidine.
+Very long reads are computed in windows (an output position depends only on the 124 positions around it), so GPU and CPU memory stay
+bounded; the values are those of the whole read.
 
 Diagnostics (environment variables): `DF_STATS=1` prints a timeline and where threads wait; `DF_PREP_PROF=1` prints preprocessing
-time per step; `DF_GPUNET_PROF=1` prints GPU time per layer type; `DF_DEBUG_READ=<read id>` prints the scaling of one read.
+time per step; `DF_GPUNET_PROF=1` / `DF_CPUNET_PROF=1` print network time per layer type; `DF_DEBUG_READ=<read id>` prints the scaling
+of one read; `DF_CPU_ISA=avx512|avx2|generic` and `DF_NO_AVX512=1` force a code path; `DF_NO_SHARE=1` disables signal sharing.
 
 ## Repository layout
 
@@ -175,19 +190,23 @@ time per step; `DF_GPUNET_PROF=1` prints GPU time per layer type; `DF_DEBUG_READ
 | `src/main.cpp` | streaming pipeline and command line |
 | `src/preprocess.cpp` | per-read preprocessing, reproducing the original operation for operation |
 | `src/gpunet.cu`, `src/gpunet.h` | the detect CNN in CUDA + cuBLAS |
-| `src/cnn.cpp`, `src/cnn.h` | TensorFlow C API wrapper (CPU-only mode) |
+| `src/cpunet.cpp`, `src/cpunet_impl.cpp`, `src/cpunet.h` | the detect CNN on the CPU (compiled per vector width, chosen at run time) |
+| `src/index.cpp` | `index` command and in-memory index |
+| `src/weights.h` | network weights reader |
+| `src/cnn.cpp`, `src/cnn.h` | TensorFlow C API wrapper (`make TF=1` only) |
 | `src/scrappie/` | event detection (scrappie, as in DNAscent) |
 | `models/` | exported network weights |
 | `tools/export_weights.py` | weight export from the DNAscent SavedModel |
-| `tools/prep_hash.cpp`, `tools/cmp_full.py`, `tools/test_fixed6.cpp` | validation: preprocessing fingerprints, `.detect` comparison, exhaustive check of the number formatting |
+| `tools/prep_hash.cpp`, `tools/check_paths.sh`, `tools/cmp_full.py`, `tools/cmp_exact.py`, `tools/test_fixed6.cpp` | validation: preprocessing fingerprints, `.detect` comparison, exhaustive check of the number formatting |
 | `tools/bench_cnn.cpp`, `tools/check_gpunet.cpp`, `tools/prototype_pytorch/` | network benchmarks, GPU network versus TensorFlow, reference PyTorch re-implementation |
 | `docs/` | [how it works](docs/how_it_works.md) and figures |
 
 ## Limitations
 
-- Only the R10.4.1 BrdU/EdU `detect` model is supported, with `.detect` output. Other DNAscent commands (`index`, `forkSense`, …)
-  remain in the original.
-- The GPU code requires an NVIDIA GPU and is built for compute capability 12.0 by default.
+- Only the R10.4.1 BrdU/EdU `detect` model is supported, with `.detect` output, and pod5 signal files. Other DNAscent commands
+  (`forkSense`, …) remain in the original.
+- The GPU code requires an NVIDIA GPU (`CUDA_ARCHS` selects the generations). The macOS build (CPU only) has not been tested on a Mac yet;
+  macOS's math library may change the preprocessing in the last bits.
 - Probabilities match the original to ~1e-5, not bit for bit (the preprocessing is bit-identical; the network's summation order differs).
 
 ## Credits and license
