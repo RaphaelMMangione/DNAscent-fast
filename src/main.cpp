@@ -13,6 +13,7 @@
 #include "core.h"
 #include "cnn.h"
 #include "gpunet.h"
+#include "htslib/bgzf.h"
 #include <thread>
 #include <mutex>
 #include <condition_variable>
@@ -39,7 +40,7 @@ static const char *help =
 "  -b,--bam         alignment BAM\n"
 "  -r,--reference   reference fasta\n"
 "  -i,--index       DNAscent index\n"
-"  -o,--output      output file (.detect)\n"
+"  -o,--output      output file (.detect, or .detect.gz for compressed output)\n"
 "  -t,--threads     preprocessing threads (default 1)\n"
 "  --GPU            GPU device(s), e.g. 0 or 0,1 (default: CPU only)\n"
 "  --batch          ignored (accepted for command-line compatibility)\n"
@@ -76,13 +77,40 @@ static Args parseArgs(int argc, char **argv){
 		else { std::cerr << "unknown option " << f << std::endl << help; exit(1); }
 	}
 	if (a.bam.empty() or a.ref.empty() or a.index.empty() or a.out.empty()){ std::cerr << help; exit(1); }
-	if (a.out.size() < 7 or a.out.substr(a.out.size() - 7) != ".detect"){
-		std::cerr << "only .detect output is supported" << std::endl;
+	auto endsWith = [&](const std::string &x){ return a.out.size() >= x.size() and a.out.compare(a.out.size() - x.size(), x.size(), x) == 0; };
+	if (not endsWith(".detect") and not endsWith(".detect.gz")){
+		std::cerr << "the output file must end in .detect or .detect.gz" << std::endl;
 		exit(1);
 	}
 	a.batch = std::max(1, a.batch);
 	return a;
 }
+
+//output file: plain text, or BGZF (gzip-compatible: zcat/pigz -dc read it) compressed on several threads
+class Output {
+	std::ofstream plain;
+	BGZF *gz = nullptr;
+public:
+	bool open(const std::string &path, int threads){
+		if (path.size() > 3 and path.compare(path.size() - 3, 3, ".gz") == 0){
+			gz = bgzf_open(path.c_str(), "w6");
+			if (gz and threads > 1) bgzf_mt(gz, threads, 256);
+			return gz != nullptr;
+		}
+		plain.open(path);
+		return plain.is_open();
+	}
+	void write(const std::string &s){
+		if (gz){
+			if (bgzf_write(gz, s.data(), s.size()) < 0){ std::cerr << std::endl << "Error: cannot write the output file" << std::endl; std::_Exit(1); }
+		}
+		else plain << s;
+	}
+	void close(){
+		if (gz){ if (bgzf_close(gz) < 0){ std::cerr << "Error: cannot close the output file" << std::endl; std::_Exit(1); } gz = nullptr; }
+		else plain.close();
+	}
+};
 
 static std::string exeDir(){
 	char buf[PATH_MAX];
@@ -247,18 +275,24 @@ int main(int argc, char **argv){
 
 	mark("CNN ready");
 	//output + log
-	std::ofstream out(args.out);
-	if (not out.is_open()){ std::cerr << "cannot open " << args.out << std::endl; return 1; }
+	Output out;
+	if (not out.open(args.out, std::max(1, envInt("DF_GZ_THREADS", 4)))){ std::cerr << "cannot open " << args.out << std::endl; return 1; }
 	{
 		auto t = std::time(nullptr);
 		auto tm = *std::localtime(&t);
 		std::ostringstream oss;
 		oss << std::put_time(&tm, "%d/%m/%Y %H:%M:%S");
-		out << "#Alignment " << args.bam << "\n#Genome " << args.ref << "\n#Index " << args.index << "\n#Threads " << args.threads
-		    << "\n#Compute " << (useGPU ? "GPU" : "CPU") << "\n#Mode CNN\n#MappingQuality " << args.minQ << "\n#MappingLength " << args.minL
-		    << "\n#SystemStartTime " << oss.str() << "\n#Software " << root << "\n#Version 4.2.1-fast\n#Commit DNAscent_fast\n";
+		std::ostringstream h;
+		h << "#Alignment " << args.bam << "\n#Genome " << args.ref << "\n#Index " << args.index << "\n#Threads " << args.threads
+		  << "\n#Compute " << (useGPU ? "GPU" : "CPU") << "\n#Mode CNN\n#MappingQuality " << args.minQ << "\n#MappingLength " << args.minL
+		  << "\n#SystemStartTime " << oss.str() << "\n#Software " << root << "\n#Version 4.2.1-fast\n#Commit DNAscent_fast\n"
+		  //column names: one '>' line per alignment (space-separated), then one tab-separated line per thymidine
+		  //(probabilities of EdU and BrdU, 9-mer on the read's strand)
+		  << "#Columns >readID contig refStart refEnd strand\n"
+		  << "#Columns refPosition\tprobEdU\tprobBrdU\t9mer\n";
+		out.write(h.str());
 	}
-	std::string logName = args.out.substr(0, args.out.size() - 7) + ".detect.log";
+	std::string logName = args.out.substr(0, args.out.rfind(".detect")) + ".detect.log";
 	std::ofstream logfile(logName);
 	std::mutex logMtx;
 
@@ -298,7 +332,7 @@ int main(int argc, char **argv){
 		Job *j;
 		auto last = std::chrono::steady_clock::now();
 		while (written.pop(j)){
-			out << j->output;
+			out.write(j->output);
 			delete j;
 			done++;
 			auto now = std::chrono::steady_clock::now();
