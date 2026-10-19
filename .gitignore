@@ -26,3 +26,6 @@ bin/DNAscent_portable
 bin/DNAscent_cpu
 bin/DNAscent_tf
 docs/versions/
+install_v2.1/
+validation/
+toolkit/
