@@ -120,6 +120,38 @@ The CPU (preprocessing) is the limiting resource once the network runs on the GP
 one per GPU (`--GPU 0` and `--GPU 1`): each run takes ~1.7× longer than alone with `-t 48`, and the server processes ~17% more reads per hour
 in total.
 
+### Without a GPU
+
+Test set of 108,761 alignments (5.6 million positions) from a BrdU-labelled run, 48 threads, same machine, one program at a time:
+
+| Program | Time | Calls changed at 0.55 (vs GPU run) |
+|---|---:|---:|
+| original, without `--GPU` | 504 s | 0 |
+| original, `--GPU 0` (TensorFlow cannot use the RTX 5090, so it also runs on the CPU, with a better thread split) | 110 s | 1 |
+| DNAscent_fast v1.2, CPU (TensorFlow) | 43 s | 1 |
+| **DNAscent_fast v2.1, CPU (own network code)** | **27 s** | 0 |
+| DNAscent_fast v2.1, `--GPU 0` | 5.0 s | — |
+
+All runs give the same reads, positions and k-mers; the largest difference to the GPU run is 0.000009.
+Without a GPU, DNAscent_fast is 4× faster than the original at its best; with a GPU, 22×.
+
+### A whole sequencing run
+
+One `detect` over a whole run (191 million alignments, ~950 GB of pod5, much more than the 128 GB of RAM), BAM straight from
+minimap2: **2 h 15 min in a single pass** (`--pod5-cache 0`). The reads come pod5 file by pod5 file in that order, so each file is read once.
+
+## Versions
+
+| Version | Date | Main changes |
+|---|---|---|
+| v1 | 9 Oct 2026 | rewrite: CUDA network, streaming pipeline, 8-cell alignment, failing reads skipped and logged |
+| v1.1 | 16 Oct 2026 | many pod5 files: per-thread reader cache, open-file limit raised |
+| v1.2 | 17 Oct 2026 | whole runs: at most 8 pod5 readers per thread, large per-read buffers released (no more memory growth) |
+| v2 | 18 Oct 2026 | whole run in one command (`--pod5-cache`), signal read once per read, several GPUs, built-in `index`, `.detect.gz` output, bounded memory for Mb reads (`--prep-memory`), named columns, portable cluster build, own CPU network (no TensorFlow needed) |
+| v2.1 | 19 Oct 2026 | `--read-coords`: the part of the read of each alignment on its `>` line |
+
+Each version is a git tag. Probabilities are the same in all versions (within 0.000002 between GPU runs).
+
 ## Building
 
 Requirements: g++ (C++17) on Linux, or clang on macOS (CPU only); for the GPU, CUDA 12.x (nvcc, cuBLAS). The build links against
@@ -172,10 +204,26 @@ bin/DNAscent detect -b alignment.bam -r reference.fa -i index.dnascent -o output
 | `-q`, `-l` | minimum mapping quality (default 20) and minimum mapped length (default 1000 bp) |
 | `--pod5-cache` | GB of pod5 files read together (default: 60% of the memory available to the job). When the pod5 files are larger, reads are processed group of pod5 files by group (one pass over the BAM per group), so the files being read stay in the page cache: one run on a whole sequencing run, no need to split the BAM per pod5 folder. `0`: no grouping |
 | `--prep-memory` | GB shared by the threads for very long reads (default: a quarter of the memory available to the job; the job's cgroup limit is used when there is one). Reads that need more wait for each other |
+| `--read-coords` | also write, on each `>` line, the part of the read in the alignment: `readStart readEnd` (on the read as sequenced, 0-based, end excluded). Tells apart two alignments of one read at the same place on the same strand |
 | `--batch` | accepted for compatibility, ignored |
 
+`-t` is 1 by default: always set it.
+
+### Which options in which context
+
+| Context | Options |
+|---|---|
+| GPU available | `--GPU 0` (about 5× faster than the CPU alone) |
+| No GPU (CPU node, laptop) | no `--GPU`, `-t` = all hardware threads |
+| BAM straight from minimap2 (not sorted) | `--pod5-cache 0`: one pass; each read's signal is also prepared once for all its alignments |
+| Coordinate-sorted BAM | default `--pod5-cache`: pod5 files are read in groups that fit in memory |
+| Analyses of short alignments (e.g. nucleosomes) | `-l 100 -q 0`, and `--read-coords` if each alignment must be matched to its part of the read |
+| Little disk space | `-o output.detect.gz` (read it with `zcat` or `pigz -dc`) |
+| Reads of several Mb, or little memory | `--prep-memory GB` |
+| SLURM job | `-t $SLURM_CPUS_PER_TASK`; memory defaults follow the job's limit; portable build (`make ARCH=x86-64-v3 CUDA_ARCHS="80 86 89 90 120"`) |
+
 Reads are written in completion order rather than input order. The `.detect` header reports `#Version 4.2.1-fast` and names the columns
-(`#Columns` lines): one `>readID contig refStart refEnd strand` line per alignment, then `refPosition probEdU probBrdU 9mer` per thymidine.
+(`#Columns` lines): one `>readID contig refStart refEnd strand` line per alignment (plus `readStart readEnd` with `--read-coords`), then `refPosition probEdU probBrdU 9mer` per thymidine.
 Very long reads are computed in windows (an output position depends only on the 124 positions around it), so GPU and CPU memory stay
 bounded; the values are those of the whole read.
 
@@ -207,6 +255,7 @@ of one read; `DF_CPU_ISA=avx512|avx2|generic` and `DF_NO_AVX512=1` force a code 
   (`forkSense`, …) remain in the original.
 - The GPU code requires an NVIDIA GPU (`CUDA_ARCHS` selects the generations). The macOS build (CPU only) has not been tested on a Mac yet;
   macOS's math library may change the preprocessing in the last bits.
+- The portable build has not been run on a cluster yet.
 - Probabilities match the original to ~1e-5, not bit for bit (the preprocessing is bit-identical; the network's summation order differs).
 
 ## Credits and license
