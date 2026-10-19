@@ -307,6 +307,8 @@ struct ReadData {
 void pod5Init(){ pod5_init(); }
 void setPrepMemory(size_t bytes){ gate.setCapacity(bytes); }
 void setPrepContext(bool keepSignal, size_t itemMaxBases){ tlKeepSignal = keepSignal; tlItemMaxBases = itemMaxBases; }
+static bool gReadCoords = false;
+void setReadCoords(bool on){ gReadCoords = on; }
 void setPod5ReadersPerThread(unsigned n){ pod5ReadersPerThread = std::max(1u, n); }
 void pod5Terminate(){ pod5_terminate(); }
 
@@ -1298,6 +1300,20 @@ PrepResult preprocess(bam1_t *record, bam_hdr_t *hdr, const Index &index, const 
 	job.refStart = rd.refStart; job.refEnd = rd.refEnd;
 	job.contig = hdr->target_name[record->core.tid];
 
+	//part of the read in this alignment, on the original read (as sequenced): clips (soft or hard) before the first
+	//base on the read and after it, bases on the read (M I = X); a reverse alignment starts after the right clip
+	{
+		const uint32_t *cig = bam_get_cigar(record);
+		int clipL = 0, clipR = 0, onRead = 0;
+		for (uint32_t i = 0; i < record->core.n_cigar; i++){
+			int op = bam_cigar_op(cig[i]), len = bam_cigar_oplen(cig[i]);
+			if (op == BAM_CSOFT_CLIP or op == BAM_CHARD_CLIP){ if (onRead == 0) clipL += len; else clipR += len; }
+			else if (op == BAM_CMATCH or op == BAM_CINS or op == BAM_CEQUAL or op == BAM_CDIFF) onRead += len;
+		}
+		job.readStart = bam_is_rev(record) ? clipR : clipL;
+		job.readEnd = job.readStart + onRead;
+	}
+
 	//same order of checks as the original read constructor: contig first, then index
 	auto contig = ref.contigs.find(job.contig);
 	if (contig == ref.contigs.end()){
@@ -1432,7 +1448,9 @@ void formatOutput(Job &job, const float *out){
 
 	std::string &s = job.output;
 	s.clear();
-	s += ">" + job.readID + " " + job.contig + " " + std::to_string(job.refStart) + " " + std::to_string(job.refEnd) + " " + job.strand + "\n";
+	s += ">" + job.readID + " " + job.contig + " " + std::to_string(job.refStart) + " " + std::to_string(job.refEnd) + " " + job.strand;
+	if (gReadCoords) s += " " + std::to_string(job.readStart) + " " + std::to_string(job.readEnd);
+	s += "\n";
 
 	//thymidine positions, in reference order on the forward strand and reversed on the reverse strand
 	char num[16];

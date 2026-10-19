@@ -61,7 +61,10 @@ static const char *help =
 "                   available to the job; reads that need more wait for each other)\n"
 "  --pod5-cache     GB of pod5 files read together (default: 60% of the memory available to the job). When the\n"
 "                   pod5 files are larger, reads are processed group of files by group, one pass over the BAM\n"
-"                   per group, so the files being read stay in the page cache. 0: one pass, no grouping\n";
+"                   per group, so the files being read stay in the page cache. 0: one pass, no grouping\n"
+"  --read-coords    also write, on each '>' line, the part of the read in the alignment: readStart readEnd\n"
+"                   (on the read as sequenced, 0-based, end excluded); tells apart two alignments of one read\n"
+"                   at the same place on the same strand\n";
 
 struct Args {
 	std::string bam, ref, index, out;
@@ -71,6 +74,7 @@ struct Args {
 	int minQ = 20, minL = 1000;
 	double prepMemoryGB = 0;   //0: default
 	double pod5CacheGB = -1;   //-1: default, 0: no grouping
+	bool readCoords = false;
 };
 
 static Args parseArgs(int argc, char **argv){
@@ -88,6 +92,7 @@ static Args parseArgs(int argc, char **argv){
 		else if (f == "--batch") a.batch = std::stoi(val());
 		else if (f == "--prep-memory") a.prepMemoryGB = std::stod(val());
 		else if (f == "--pod5-cache") a.pod5CacheGB = std::stod(val());
+		else if (f == "--read-coords") a.readCoords = true;
 		else if (f == "--GPU"){
 			std::stringstream ss(val());
 			std::string g;
@@ -284,6 +289,7 @@ int main(int argc, char **argv){
 	}
 	const std::string root = exeDir();
 	const bool useGPU = not args.gpus.empty();
+	setReadCoords(args.readCoords);
 	setPrepMemory(args.prepMemoryGB > 0 ? (size_t) (args.prepMemoryGB * (1ull << 30)) : memoryLimit() / 4);
 
 #ifndef DF_WITH_CUDA
@@ -356,7 +362,7 @@ int main(int argc, char **argv){
 		  << "\n#SystemStartTime " << oss.str() << "\n#Software " << root << "\n#Version 4.2.1-fast\n#Commit DNAscent_fast\n"
 		  //column names: one '>' line per alignment (space-separated), then one tab-separated line per thymidine
 		  //(probabilities of EdU and BrdU, 9-mer on the read's strand)
-		  << "#Columns >readID contig refStart refEnd strand\n"
+		  << "#Columns >readID contig refStart refEnd strand" << (args.readCoords ? " readStart readEnd" : "") << "\n"
 		  << "#Columns refPosition\tprobEdU\tprobBrdU\t9mer\n";
 		out.write(h.str());
 	}

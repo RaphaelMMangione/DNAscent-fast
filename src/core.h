@@ -90,6 +90,7 @@ int indexMain(int argc, char **argv);
 struct Job {
 	std::string readID, contig, strand;
 	int refStart = 0, refEnd = 0;
+	int readStart = 0, readEnd = 0;     //part of the read in this alignment (original read orientation, 0-based, end excluded)
 	bool isReverse = false;
 	size_t N = 0;                       //positions
 	std::vector<float> core, residual;  //N each
@@ -129,6 +130,8 @@ void setPrepMemory(size_t bytes);
 //before each preprocess() call of a worker: keepSignal = another alignment of the same read follows on this thread
 //(its signal and events are then kept and reused); itemMaxBases = longest sequence among the read's alignments
 void setPrepContext(bool keepSignal, size_t itemMaxBases);
+//--read-coords: write readStart readEnd at the end of each '>' line
+void setReadCoords(bool on);
 //maximum number of pod5 files kept open by each worker thread
 void setPod5ReadersPerThread(unsigned n);
 void pod5Terminate();
