@@ -6,7 +6,9 @@ attic/
 # links to the libraries and models of an existing DNAscent build (see README)
 tensorflow
 dnn_models
-pore_models
+# pore_models: only the 9-mer model used by detect is in the repo (from MBoemo/DNAscent, GPL-3.0)
+pore_models/*
+!pore_models/r10.4.1_400bps.nucleotide.9mer.model
 third_party/
 # python caches
 __pycache__/

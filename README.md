@@ -155,16 +155,16 @@ Each version is a git tag. Probabilities are the same in all versions (within 0.
 ## Building
 
 Requirements: g++ (C++17) on Linux, or clang on macOS (CPU only); for the GPU, CUDA 12.x (nvcc, cuBLAS). The build links against
-libraries and models from an existing DNAscent build:
+libraries and models from an existing DNAscent build. The pore model is included in the repo
+(`pore_models/r10.4.1_400bps.nucleotide.9mer.model`, from [MBoemo/DNAscent](https://github.com/MBoemo/DNAscent), GPL-3.0;
+262144 lines, md5 `d2bdab5579a3a4493187277d4ef6ae1d`): do not replace it.
 
 | Link | Content |
 |---|---|
-| `pore_models/` | DNAscent pore models (`r10.4.1_400bps.nucleotide.9mer.model`) |
 | `third_party/htslib`, `third_party/pod5-file-format` | built htslib and pod5 C++ libraries |
 | `tensorflow/`, `dnn_models/` | only for `make TF=1` (comparison with the original TensorFlow CPU model) |
 
 ```bash
-ln -s <dnascent_build>/pore_models pore_models
 mkdir -p third_party bin
 ln -s <dnascent_build>/htslib third_party/htslib
 ln -s <dnascent_build>/pod5-file-format third_party/pod5-file-format
